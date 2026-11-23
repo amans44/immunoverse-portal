@@ -18,7 +18,7 @@
         "lncRNA": 111,
         "pseudogene": 25
       },
-      "genes": 550,
+      "genes": 411,
       "totalSamples": 125
     },
     {
@@ -32,7 +32,7 @@
         "self_gene": 13,
         "nuORF": 6
       },
-      "genes": 21,
+      "genes": 22,
       "totalSamples": 2
     },
     {
@@ -54,7 +54,7 @@
         "lncRNA": 69,
         "pseudogene": 14
       },
-      "genes": 372,
+      "genes": 294,
       "totalSamples": 60
     },
     {
@@ -75,7 +75,7 @@
         "pseudogene": 15,
         "lncRNA": 64
       },
-      "genes": 466,
+      "genes": 355,
       "totalSamples": 15
     },
     {
@@ -89,7 +89,7 @@
         "self_gene": 3,
         "nuORF": 2
       },
-      "genes": 3,
+      "genes": 2,
       "totalSamples": 4
     },
     {
@@ -111,7 +111,7 @@
         "lncRNA": 206,
         "pseudogene": 36
       },
-      "genes": 1305,
+      "genes": 1085,
       "totalSamples": 120
     },
     {
@@ -130,7 +130,7 @@
         "lncRNA": 5,
         "pseudogene": 3
       },
-      "genes": 79,
+      "genes": 71,
       "totalSamples": 3
     },
     {
@@ -153,7 +153,7 @@
         "lncRNA": 6,
         "pseudogene": 2
       },
-      "genes": 108,
+      "genes": 95,
       "totalSamples": 7
     },
     {
@@ -174,7 +174,7 @@
         "lncRNA": 225,
         "pseudogene": 29
       },
-      "genes": 809,
+      "genes": 600,
       "totalSamples": 33
     },
     {
@@ -196,7 +196,7 @@
         "nuORF": 126,
         "pseudogene": 8
       },
-      "genes": 270,
+      "genes": 227,
       "totalSamples": 56
     },
     {
@@ -216,7 +216,7 @@
         "lncRNA": 51,
         "pseudogene": 15
       },
-      "genes": 297,
+      "genes": 232,
       "totalSamples": 72
     },
     {
@@ -237,7 +237,7 @@
         "pseudogene": 11,
         "lncRNA": 93
       },
-      "genes": 526,
+      "genes": 421,
       "totalSamples": 75
     },
     {
@@ -258,7 +258,7 @@
         "lncRNA": 152,
         "pseudogene": 27
       },
-      "genes": 899,
+      "genes": 732,
       "totalSamples": 56
     },
     {
@@ -280,7 +280,7 @@
         "lncRNA": 151,
         "pseudogene": 27
       },
-      "genes": 937,
+      "genes": 771,
       "totalSamples": 56
     },
     {
@@ -298,7 +298,7 @@
         "lncRNA": 6,
         "pseudogene": 2
       },
-      "genes": 78,
+      "genes": 56,
       "totalSamples": 7
     },
     {
@@ -319,7 +319,7 @@
         "lncRNA": 14,
         "pseudogene": 2
       },
-      "genes": 126,
+      "genes": 101,
       "totalSamples": 16
     },
     {
@@ -342,7 +342,7 @@
         "lncRNA": 109,
         "pseudogene": 21
       },
-      "genes": 639,
+      "genes": 496,
       "totalSamples": 62
     },
     {
@@ -363,7 +363,7 @@
         "nuORF": 565,
         "pseudogene": 25
       },
-      "genes": 583,
+      "genes": 436,
       "totalSamples": 22
     },
     {
@@ -382,7 +382,7 @@
         "lncRNA": 2,
         "pseudogene": 2
       },
-      "genes": 21,
+      "genes": 24,
       "totalSamples": 23
     },
     {
@@ -404,7 +404,7 @@
         "lncRNA": 537,
         "pseudogene": 100
       },
-      "genes": 2601,
+      "genes": 2169,
       "totalSamples": 103
     },
     {
@@ -421,7 +421,7 @@
         "variant": 1,
         "nuORF": 5
       },
-      "genes": 18,
+      "genes": 17,
       "totalSamples": 2
     }
   ],
@@ -451,7 +451,7 @@
   "totals": {
     "targets": 26546,
     "tumorSpecific": 23913,
-    "genes": 10708
+    "genes": 8617
   },
   "labels": {
     "self_gene": "Self-gene (Canonical self-antigen)",
