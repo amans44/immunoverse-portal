@@ -663,6 +663,30 @@ const IMG_PROXY = IMG_PROXIES[0]; // kept for truthy checks elsewhere
 
 ## Change log
 
+### 2026-11-28 — Landing-page highlight numbers corrected to the revised manuscript
+
+Aman flagged seven stale hard-coded figures on the landing page by annotating portal
+screenshots in `references/finalize_figure_table_paper.pptx`. They were left over from
+the older manuscript; no data rebuild was involved. Applied identically to
+`index.html`, `reviewers/index.html` and `demo/index.html` (the three copies of the
+page), each number changed in both the body sentence and the stat tile where it appears
+in both:
+
+| Card | Was | Now |
+| --- | --- | --- |
+| Splicing-derived PMEL — "Specific T cells" | 53% | **48%** |
+| LINE1 ORF2 — tumor types (body + tile) | 12 | **15** |
+| Cryptic ORFs — Ribo-Seq ribosomal occupancy (body + tile) | 62% | **64%** |
+| MAGE-A4 — cancer types (body + tile) | 13 | **9** |
+| PRAME GQHLHLETF — B*15:01 carrier recurrence (body + tile) | 67% | **71%** |
+| How-it-works 02 — Tesorai peptide-ID improvement | 125% | **123%** |
+| How-it-works 03 — candidates excluded on normal-tissue evidence | n=4,372 | **n=4,392** |
+
+Unchanged because Aman did not mark them: the 19% that accompanies n=4,392, "27% for the
+canonical SLLQHLIGL", 69% of the non-canonical immunopeptidome, 89% SKCM recurrence,
+34% HLA-A2 carriers, and the N. circulans / neoantigen cards. `reviewers/` was edited
+directly this time rather than left frozen, matching the 2026-10-14 precedent.
+
 ### 2026-10-14 — /reviewers/ refreshed to the revised paper numbers + new data
 
 On Aman's explicit request. `reviewers/index.html` and `reviewers/chatbot/chatbot.js`
