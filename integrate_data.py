@@ -442,7 +442,7 @@ def check_cohort_size(code, enhanced_file, total_patients):
     per-HLA "n / N" denominators are inflated. Known offenders as of 2026-12-15:
     COAD (35 vs 9 — studies PXD028309 and PXD023805_JPST001069_faims are absent
     from the enhanced table) and KIRC (18 vs 17). Deliberately a warning, not a
-    hard failure: the daily rebuild must keep shipping the other 21 cancers.
+    hard failure: the daily rebuild must keep shipping the other 19 cancers.
     """
     implied = implied_cohort_size(enhanced_file)
     if implied is None:

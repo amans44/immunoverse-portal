@@ -149,8 +149,8 @@ been searched yet — the `phase2_` batches, which appear **nowhere** in
 `is_phase2_row()` drops them, in both `load_metadata`'s patient set (`totalSamples`)
 and its per-allele counts. Without that, N counts patients n can never reach:
 SKCM sPMEL `KTWDQVPFSV` on `A*02:01` read **10/42** instead of **10/29**, and
-`totalSamples` read 103 instead of 81. 10 of 23 cancers carry `phase2_` rows
-(AML, BRCA, COAD, GBM, KIRC, LIHC, LUAD, LUSC, OV, SKCM), so this was never a
+`totalSamples` read 103 instead of 81. 11 of 21 cancers carry `phase2_` rows
+(AML, BRCA, COAD, GBM, KIRC, LIHC, LUAD, LUSC, OV, PAAD, SKCM), so this was never a
 one-cancer bug.
 
 > Homozygosity is **not** the cause, though it looks like it. 39 of SKCM's 464
@@ -161,7 +161,7 @@ one-cancer bug.
 `implied_cohort_size()` cross-checks N against upstream: the enhanced table ships
 a precomputed `recurrence` per peptide next to the `samples` list it came from,
 so the true cohort size is the unique D with `round(len(samples)/D, 2) ==
-recurrence` on **every** row. After the `phase2_` fix, 21 of 23 cancers match
+recurrence` on **every** row. After the `phase2_` fix, 19 of 21 cancers match
 that D exactly (SKCM → 81 on all 6,371 rows). `check_cohort_size()` warns —
 never fails, so the daily rebuild still ships — on the two that don't:
 
@@ -719,7 +719,7 @@ Verified before changing anything.
 whose peptides have not been searched yet — 202 of SKCM's 464 rows, 21 extra
 patients. They appear **nowhere** in `{CANCER}_final_enhanced.txt` (grep: zero
 `phase2_` hits in any enhanced table), so every one of them inflated N while being
-unreachable by n. Affected 10 of 23 cancers.
+unreachable by n. Affected 11 of 21 cancers.
 
 **What changed** (`integrate_data.py`):
 - `is_phase2_row()` — drops `phase2_`-prefixed rows from `load_metadata`, fixing both
@@ -731,7 +731,7 @@ unreachable by n. Affected 10 of 23 cancers.
 
 **Verification:** SKCM `A*02:01` → **10/29**, matching Frank exactly; `totalSamples`
 103 → **81**, which is also the D implied by his `recurrence` column on all 6,371
-SKCM rows. 21 of 23 cancers now agree with their upstream D exactly.
+SKCM rows. 19 of 21 cancers now agree with their upstream D exactly.
 
 **Known-remaining, flagged not fixed:** COAD (35 vs 9) and KIRC (18 vs 17) have
 *additional* unsearched samples that carry no `phase2_` prefix — see the
