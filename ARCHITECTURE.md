@@ -133,6 +133,48 @@ Frontend: `IMMUNO_CFG` in `index.html` holds both thresholds and a
 one of seven deterministic states (**no LLM**), and `immunoEvidence()` exposes the
 result as structured read-only evidence on `window.__IV_IMMUNO_EVIDENCE`.
 
+#### HLA detection frequency denominators
+
+The per-HLA "n / N" in the peptide drawer is `bind[4] / bind[6]`: **n** = patients
+the peptide was detected in *on that allele* (keys of
+`presented_by_each_sample_hla`, which are `biology` patient IDs, deduplicated per
+allele), **N** = patients in the cohort carrying that allele
+(`load_metadata` → `hla_patient_count`). Both sides must count the **same
+cohort**, and that cohort is the set of **searched** samples, not every sample
+with an HLA type on the shared drive.
+
+`{CANCER}_metadata.txt` lists HLA types for samples whose peptides have *not*
+been searched yet — the `phase2_` batches, which appear **nowhere** in
+`{CANCER}_final_enhanced.txt` (zero occurrences in any enhanced table).
+`is_phase2_row()` drops them, in both `load_metadata`'s patient set (`totalSamples`)
+and its per-allele counts. Without that, N counts patients n can never reach:
+SKCM sPMEL `KTWDQVPFSV` on `A*02:01` read **10/42** instead of **10/29**, and
+`totalSamples` read 103 instead of 81. 10 of 23 cancers carry `phase2_` rows
+(AML, BRCA, COAD, GBM, KIRC, LIHC, LUAD, LUSC, OV, SKCM), so this was never a
+one-cancer bug.
+
+> Homozygosity is **not** the cause, though it looks like it. 39 of SKCM's 464
+> metadata rows do write a homozygous allele twice (`A*02:01,A*02:01,…`), but
+> `patient_hlas` is a `set`, so each patient is already counted once per allele.
+> Don't "fix" a double-count that isn't there.
+
+`implied_cohort_size()` cross-checks N against upstream: the enhanced table ships
+a precomputed `recurrence` per peptide next to the `samples` list it came from,
+so the true cohort size is the unique D with `round(len(samples)/D, 2) ==
+recurrence` on **every** row. After the `phase2_` fix, 21 of 23 cancers match
+that D exactly (SKCM → 81 on all 6,371 rows). `check_cohort_size()` warns —
+never fails, so the daily rebuild still ships — on the two that don't:
+
+| cancer | our N | upstream D | why |
+|---|---|---|---|
+| COAD | 35 | 9 | studies `PXD028309` (0 of 10 patients searched) and `PXD023805_JPST001069_faims` (1 of 17) are absent from the enhanced table but carry no `phase2_` prefix |
+| KIRC | 18 | 17 | one `MSV000096406_faims` patient never appears in the enhanced table |
+
+Those two need the authoritative searched-sample list from Frank; until then their
+denominators stay inflated and the build log says so. `integrate_inhouse.py` calls
+the same `I.load_metadata`, so it inherits the fix; in-house cohorts have no
+`phase2_` rows, so the filter is a no-op there.
+
 ### Hub data — Dropbox → private GCS (NOT this repo)
 **Changed 2026-07-22.** The Hub used to be public: `sync_hub.py` pulled the NYU
 open share and committed the results into `hub/data_js/` + `hub/data/raw/`, which
@@ -662,6 +704,44 @@ const IMG_PROXY = IMG_PROXIES[0]; // kept for truthy checks elsewhere
 ---
 
 ## Change log
+
+### 2026-12-15 — HLA detection-frequency denominators excluded the unsearched phase-2 cohort
+
+**Reported by Frank:** in SKCM, sPMEL `KTWDQVPFSV` on `A*02:01` showed **10/42** in
+the peptide drawer where his own Dash app shows **10/29**. He suspected the
+denominator double-counted homozygous `A*02:01` patients.
+
+**Not homozygosity.** `load_metadata` builds `patient_hlas` as a `set` per patient,
+so an allele written twice (39 of SKCM's 464 rows do this) is already counted once.
+Verified before changing anything.
+
+**Actual cause:** `{CANCER}_metadata.txt` carries HLA types for the `phase2_` batches
+whose peptides have not been searched yet — 202 of SKCM's 464 rows, 21 extra
+patients. They appear **nowhere** in `{CANCER}_final_enhanced.txt` (grep: zero
+`phase2_` hits in any enhanced table), so every one of them inflated N while being
+unreachable by n. Affected 10 of 23 cancers.
+
+**What changed** (`integrate_data.py`):
+- `is_phase2_row()` — drops `phase2_`-prefixed rows from `load_metadata`, fixing both
+  the per-allele counts (`bind[6]`) and `totalSamples`. Checks `study`/`batch`/
+  `sample`/`biology`, though only `study` carries the prefix today.
+- `implied_cohort_size()` + `check_cohort_size()` — recover the cohort size upstream
+  actually used, as the unique D satisfying `round(len(samples)/D, 2) == recurrence`
+  on every row of the enhanced table, and warn when ours disagrees.
+
+**Verification:** SKCM `A*02:01` → **10/29**, matching Frank exactly; `totalSamples`
+103 → **81**, which is also the D implied by his `recurrence` column on all 6,371
+SKCM rows. 21 of 23 cancers now agree with their upstream D exactly.
+
+**Known-remaining, flagged not fixed:** COAD (35 vs 9) and KIRC (18 vs 17) have
+*additional* unsearched samples that carry no `phase2_` prefix — see the
+"HLA detection frequency denominators" section. `check_cohort_size()` warns on both
+every build. Resolving them needs the searched-sample list from Frank; guessing a
+cohort from which patients happen to appear in the enhanced table was rejected
+because SKCM would lose a legitimate patient who simply has no detections.
+
+> **Deploy note:** this changes every affected cancer's `data_js/` + `data/`, so it
+> needs a full rebuild (or the daily Action) — not a hand-patch of SKCM.
 
 ### 2026-11-28 — Landing-page highlight numbers corrected to the revised manuscript
 

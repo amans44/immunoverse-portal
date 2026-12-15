@@ -382,13 +382,89 @@ def load_dual_immunogenicity(combined_path, deep_path=None):
     return deep, prime, stats
 
 
+def is_phase2_row(row):
+    """True when a metadata row belongs to the not-yet-searched phase-2 cohort.
+
+    `{CANCER}_metadata.txt` lists HLA types for *every* sample on the shared
+    drive, including the phase-2 batches whose peptides have **not** been
+    searched yet — those carry a `phase2_` prefix on the `study` column and
+    appear nowhere in `{CANCER}_final_enhanced.txt` (verified: zero `phase2_`
+    occurrences in any enhanced table). Counting them would inflate every
+    denominator against a numerator that can never grow to match. See
+    ARCHITECTURE.md "HLA detection frequency denominators".
+
+    The prefix only ever lands on `study` in the current files, but the other
+    identity columns are checked too so a relabelled batch can't slip through.
+    """
+    for key in ('study', 'batch', 'sample', 'biology'):
+        if str(row.get(key) or '').strip().startswith('phase2_'):
+            return True
+    return False
+
+
+def implied_cohort_size(enhanced_file, limit=400):
+    """Recover the patient count behind the upstream `recurrence` column.
+
+    `{CANCER}_final_enhanced.txt` ships a precomputed `recurrence` per peptide,
+    rounded to 2 dp, alongside the `samples` list it was computed from. For the
+    true cohort size D, `round(len(samples)/D, 2) == recurrence` holds on every
+    row; a wrong D breaks on at least one. Returns the smallest D that fits all
+    rows, or None when no single value does (so the caller can't act on a guess).
+
+    This is an independent cross-check on the denominator we derive ourselves
+    from metadata.txt — it comes from upstream, not from our own counting.
+    """
+    pairs = []
+    try:
+        with open(enhanced_file, 'r', newline='') as f:
+            for r in csv.DictReader(f, delimiter='\t'):
+                rec = safe_float(r.get('recurrence'))
+                if rec is None:
+                    continue
+                k = len([x for x in (r.get('samples') or '').split(',') if x.strip()])
+                if k:
+                    pairs.append((k, rec))
+    except OSError:
+        return None
+    if not pairs:
+        return None
+    for d in range(1, limit + 1):
+        if all(round(k / d, 2) == rec for k, rec in pairs):
+            return d
+    return None
+
+
+def check_cohort_size(code, enhanced_file, total_patients):
+    """Warn when our cohort disagrees with the one upstream `recurrence` used.
+
+    A mismatch means metadata.txt still lists samples whose peptides were never
+    searched (beyond the `phase2_` batches we already drop), so this cancer's
+    per-HLA "n / N" denominators are inflated. Known offenders as of 2026-12-15:
+    COAD (35 vs 9 — studies PXD028309 and PXD023805_JPST001069_faims are absent
+    from the enhanced table) and KIRC (18 vs 17). Deliberately a warning, not a
+    hard failure: the daily rebuild must keep shipping the other 21 cancers.
+    """
+    implied = implied_cohort_size(enhanced_file)
+    if implied is None:
+        print(f'    [warn] {code}: could not recover cohort size from recurrence column')
+    elif implied != total_patients:
+        print(f'    [WARN] {code}: cohort size {total_patients} from metadata, but the '
+              f'upstream recurrence column implies {implied} - per-HLA denominators '
+              f'are likely inflated for this cancer. Needs the searched-sample list.')
+    return implied
+
+
 def load_metadata(filepath):
     """Load metadata.txt to get per-patient HLA types.
     Returns: {sample_name: set_of_hla_alleles}, total_unique_patients, per_hla_patient_count
+
+    Phase-2 rows are skipped entirely (see `is_phase2_row`), so the cohort here
+    matches the one Frank's upstream `recurrence` column is computed over.
     """
     sample_hlas = {}
     patient_hlas = defaultdict(set)  # patient -> set of alleles
     patients = set()
+    skipped_phase2 = 0
 
     with open(filepath, 'r') as f:
         reader = csv.DictReader(f, delimiter='\t')
@@ -397,6 +473,9 @@ def load_metadata(filepath):
             biology = row.get('biology', '').strip()
             hla_str = row.get('HLA', '').strip().strip('"')
             if not sample:
+                continue
+            if is_phase2_row(row):
+                skipped_phase2 += 1
                 continue
             patients.add(biology or sample)
             alleles = set()
@@ -408,11 +487,16 @@ def load_metadata(filepath):
             sample_hlas[sample] = alleles
             patient_hlas[biology or sample] |= alleles
 
-    # Count how many unique patients carry each allele
+    # Count how many unique patients carry each allele. `alleles` is a set, so a
+    # patient homozygous at a locus (the raw HLA string lists the allele twice)
+    # is counted once — this is NOT where denominators get inflated.
     hla_patient_count = defaultdict(int)
     for pat, alleles in patient_hlas.items():
         for a in alleles:
             hla_patient_count[a] += 1
+
+    if skipped_phase2:
+        print(f'    skipped {skipped_phase2} phase2_ metadata rows (no peptide data yet)')
 
     return sample_hlas, len(patients), dict(hla_patient_count)
 
@@ -870,6 +954,7 @@ def process_cancer(code, immuno_lookup, immuno_stats, transcript_map=None, prime
     if metadata_file.exists():
         _, total_patients, hla_patient_count = load_metadata(metadata_file)
         print(f'  {code}: {total_patients} patients, {len(hla_patient_count)} unique HLA alleles in metadata')
+        check_cohort_size(code, enhanced_file, total_patients)
 
     # Pre-scan for parent-gene expression so non-self classes get a sensible value.
     expr_by_gene, expr_by_ensg = build_gene_expression_map(enhanced_file)

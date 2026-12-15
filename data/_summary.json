@@ -19,7 +19,7 @@
         "pseudogene": 25
       },
       "genes": 653,
-      "totalSamples": 125
+      "totalSamples": 95
     },
     {
       "code": "BLCA",
@@ -55,7 +55,7 @@
         "pseudogene": 14
       },
       "genes": 450,
-      "totalSamples": 60
+      "totalSamples": 10
     },
     {
       "code": "CESC",
@@ -112,7 +112,7 @@
         "pseudogene": 36
       },
       "genes": 1492,
-      "totalSamples": 120
+      "totalSamples": 35
     },
     {
       "code": "DLBC",
@@ -175,7 +175,7 @@
         "pseudogene": 29
       },
       "genes": 966,
-      "totalSamples": 33
+      "totalSamples": 30
     },
     {
       "code": "HNSC",
@@ -217,7 +217,7 @@
         "pseudogene": 15
       },
       "genes": 349,
-      "totalSamples": 72
+      "totalSamples": 18
     },
     {
       "code": "LIHC",
@@ -238,7 +238,7 @@
         "lncRNA": 93
       },
       "genes": 622,
-      "totalSamples": 75
+      "totalSamples": 55
     },
     {
       "code": "LUAD",
@@ -259,7 +259,7 @@
         "pseudogene": 27
       },
       "genes": 1045,
-      "totalSamples": 56
+      "totalSamples": 17
     },
     {
       "code": "LUSC",
@@ -281,7 +281,7 @@
         "pseudogene": 27
       },
       "genes": 1084,
-      "totalSamples": 56
+      "totalSamples": 17
     },
     {
       "code": "MESO",
@@ -343,7 +343,7 @@
         "pseudogene": 21
       },
       "genes": 761,
-      "totalSamples": 62
+      "totalSamples": 54
     },
     {
       "code": "PAAD",
@@ -364,7 +364,7 @@
         "pseudogene": 25
       },
       "genes": 712,
-      "totalSamples": 22
+      "totalSamples": 20
     },
     {
       "code": "RT",
@@ -405,7 +405,7 @@
         "pseudogene": 100
       },
       "genes": 3054,
-      "totalSamples": 103
+      "totalSamples": 81
     },
     {
       "code": "STAD",
