@@ -622,7 +622,7 @@ The portal needs to read the *bytes* of NYU figures in two cases:
 
 Cross-origin `fetch()` requires CORS headers, which NYU doesn't send. We proxy through a CORS-enabled middleman.
 
-### Fallback chain (in `index.html` only)
+### Fallback chain (`index.html` and, since 2026-12-17, `reviewers/index.html`)
 
 Defined as `IMG_PROXIES` at `index.html:~6081`:
 
@@ -641,9 +641,20 @@ direct `fetch(IMG_PROXY + url)` that would bypass the fallback chain. `reviewers
 carries the same boolean form. `demo/index.html` is different and unaffected: there
 `IMG_PROXY` is a genuine single-proxy URL string, not a flag.
 
-`_proxiedFetch(targetUrl)` iterates the array; first proxy to return a 2xx **that is not `text/html`** wins. A 200 alone is not trusted: when NYU bounces a proxy's egress IP it answers 200 with its "Login to InsideHealth" Drupal page (see change log 2026-12-17). `fetchSvgIfExists` additionally requires the body to contain `<svg`, and `mountInteractiveSvg` never overwrites its host on a parse failure — the plain `<img>` chain (SVG → PNG → R2) stays in place.
+`_proxiedFetch(targetUrl)` iterates the array; first proxy to return a 2xx **that is not `text/html`** wins. A 200 alone is not trusted: when NYU bounces a proxy's egress IP it answers 200 with its "Login to InsideHealth" Drupal page (see change log 2026-12-17). **In `index.html` only**, `fetchSvgIfExists` additionally requires the body to contain `<svg`, and `mountInteractiveSvg` never overwrites its host on a parse failure — the plain `<img>` chain (SVG → PNG → R2) stays in place.
 
-`demo/index.html` still uses a single `IMG_PROXY = 'https://immunoverse-proxy.amansharma-e44.workers.dev/?url='`. `reviewers/index.html` now uses the same multi-proxy `IMG_PROXIES` array as root (refreshed 2026-08-06).
+⚠ **Guard coverage differs per page. Check before assuming:**
+
+| Guard | `index.html` | `reviewers/` | `demo/` |
+|---|---|---|---|
+| multi-proxy `IMG_PROXIES` array | ✅ | ✅ (2026-08-06) | ❌ single URL |
+| `IMG_PROXY` is a boolean | ✅ | ✅ (2026-12-17) | ❌ n/a — a real URL there |
+| 6 s per-attempt cap + `text/html` guard in `_proxiedFetch` | ✅ | ✅ (2026-12-17) | ❌ |
+| `<svg`-in-body check in `fetchSvgIfExists` | ✅ | ❌ | ❌ |
+| non-destructive `mountInteractiveSvg` on parse failure | ✅ | ❌ (~line 7615 still overwrites its host) | ❌ |
+| R2-mirror fallback in `_fetchImageBlob` | ✅ | ❌ | ❌ |
+
+`demo/index.html` still uses a single `IMG_PROXY = 'https://immunoverse-proxy.amansharma-e44.workers.dev/?url='` and has none of the 2026-12-17 hardening, per its pin.
 
 ### Why two proxies
 - **Deno Deploy** (`immunoverse-proxy.amans44.deno.net`): runs on Deno's network, reliably reaches NYU. Primary. ⚠ **SUSPENDED as of 2026-12-17** — answers `503 USAGE_EXCEEDED` for every request until its usage limit is raised. It fails *fast* (~0.12 s, nowhere near the 6 s per-attempt cap), which is why it is still listed first: the wasted attempt is negligible and the order self-heals when the limit is lifted.
@@ -794,6 +805,23 @@ code whose trust in a 200 produced the bug in the entry below. With both proxies
 a reviewer clicking PNG can still be handed NYU's login page saved as a `.png`. **Deliberately
 not fixed here**, because porting the figure-rendering fix is a behaviour change to a
 reviewer-facing page rather than the naming fix that was asked for. Flagged for a decision.
+
+> **Follow-up same day — superseded: `reviewers/_proxiedFetch` WAS ported** (explicit ask).
+> The paragraph above is left as written, per append-only, but its "deliberately not fixed"
+> no longer holds. `reviewers/index.html`'s `_proxiedFetch` is now **byte-identical in
+> behaviour** to `index.html`'s (verified by stripping comments and diffing both function
+> bodies): the 6 s `AbortSignal.timeout` cap, `if (!r.ok) continue`, and the `text/html`
+> guard that refuses a 200 carrying NYU's login page. `_fetchImageBlob` there already does
+> `if (!r) return null`, so a refusal falls through to "open in new tab" exactly as on root —
+> checked, not assumed.
+>
+> ⚠ **Still NOT ported to `reviewers/`, and still a real exposure:** the destructive
+> `host.innerHTML = '<div class="svg-error">Failed to parse SVG: …'` at ~line 7615, and the
+> `<svg`-in-body check in `fetchSvgIfExists`. The `text/html` guard above is what keeps HTML
+> away from the parser, so the common path that produced the blank figure is closed; what
+> remains is a genuinely malformed SVG, which would still wipe the `<img>` that was already
+> showing the figure. `reviewers/_fetchImageBlob` also has no R2-mirror fallback — moot while
+> the bucket has no CORS policy.
 
 **Not touched:** `demo/`, per its standing pin — it still uses a single-proxy
 `IMG_PROXY = '…workers.dev/?url='` string (a real URL there, not a boolean).

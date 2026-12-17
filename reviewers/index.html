@@ -6077,10 +6077,28 @@ const IMG_PROXIES = [
 const IMG_PROXY = IMG_PROXIES.length > 0;
 
 async function _proxiedFetch(targetUrl) {
+  // Ported from index.html on 2026-12-17. One attempt per proxy, no retry.
   for (const proxy of IMG_PROXIES) {
     try {
-      const r = await fetch(proxy + encodeURIComponent(targetUrl));
-      if (r.ok) return r;
+      // Bad proxy responses can hang for many seconds; cap each attempt so a
+      // download never sits on "Fetching figure…" for long. (Observed: the
+      // Cloudflare Worker 502s after ~12 s.)
+      const opts = (window.AbortSignal && AbortSignal.timeout) ? { signal: AbortSignal.timeout(6000) } : {};
+      const r = await fetch(proxy + encodeURIComponent(targetUrl), opts);
+      if (!r.ok) continue;
+      // ⚠ A 200 IS NOT PROOF WE GOT THE FIGURE. When NYU bounces a proxy's
+      // egress IP it answers 200 with its "Login to InsideHealth" Drupal page.
+      // Every target here is a figure (svg/png), so an HTML body is a failure.
+      // Without this the login page was returned as the "SVG": the PNG button
+      // saved it as a .png, and mountInteractiveSvg then failed to parse it and
+      // replaced the figure with its error box (see the ~line 7615 innerHTML,
+      // still destructive here — this guard is what keeps HTML away from it).
+      const ct = (r.headers.get('content-type') || '').toLowerCase();
+      if (ct.indexOf('text/html') === 0) {
+        console.warn('proxy returned HTML instead of the figure:', proxy, targetUrl);
+        continue;
+      }
+      return r;
     } catch (e) {
       console.warn('proxy fetch failed:', proxy, e);
     }
