@@ -667,6 +667,42 @@ few figures** — the first request warms Cloudflare's cache and every repeat th
 `CF-Cache-Status: REVALIDATED` with the real figure, which looks like full health and is
 just the cached-only behaviour. Sample *distinct* figures, *once each*.
 
+#### ⚠ A browser sees these failures differently from `curl`. Debug accordingly.
+
+Verified in the live page's console on 2026-12-17. Both symptoms below are the **expected,
+handled** behaviour of a degraded proxy chain — neither is a bug in the portal, and the
+static figures render throughout.
+
+| Proxy | What `curl` sees | What the browser logs |
+|---|---|---|
+| Deno (suspended) | a readable `503 USAGE_EXCEEDED` in ~0.12 s | ❗ *"blocked by CORS policy: No 'Access-Control-Allow-Origin' header"* + `net::ERR_FAILED` |
+| Cloudflare Worker | `200 text/html` (login page), or `502` after ~12 s | `TimeoutError: signal timed out` at 6 s, or the `text/html` guard's warning |
+
+**Why Deno looks like a CORS fault:** a suspended Deno Deploy app serves its own error page,
+and that page carries no `Access-Control-Allow-Origin` header. So the browser rejects the
+response before the code can read the status — `_proxiedFetch` never sees a `503`, it sees a
+thrown `TypeError: Failed to fetch` and moves to the next proxy. The console error names
+*our* proxy URL and the word "CORS", which reads like a misconfigured proxy; it is an
+upstream suspension, and raising the usage limit clears it. **Do not add CORS headers
+anywhere to chase this.**
+
+⚠ **Raising the 6 s cap does NOT recover the Worker — measured, do not retry it.** The
+`TimeoutError` makes it look as though a working proxy is being cut off at 6 s when it needs
+~12 s. Re-run with a 25 s cap and the Worker returns `200 text/html` — the login page — after
+~10 s. The cap is not hiding a working fetch; a longer cap only makes a reviewer wait longer
+for the same failure.
+
+⚠ **The same figure can answer differently per client.** `AML/AAAAARTAF_percentile.svg`
+returned a real `image/svg+xml` to `curl` and NYU's login page to the browser within the same
+hour (different egress path to NYU, plus the flapping already described). A single probe —
+from either client — proves nothing about the chain's health.
+
+**Confirmed working in production** on the live `reviewers/` page the same day: `IMG_PROXY`
+evaluates to boolean `true`, the deployed `_proxiedFetch` carries both guards, and three
+distinct AML SVG fetches each returned `null` and fell through to the static `<img>` — i.e.
+a reviewer sees the real figure instead of a broken one or an HTML login page saved as
+a `.png`.
+
 ---
 
 ## Cloudflare Workers
@@ -822,6 +858,23 @@ reviewer-facing page rather than the naming fix that was asked for. Flagged for 
 > remains is a genuinely malformed SVG, which would still wipe the `<img>` that was already
 > showing the figure. `reviewers/_fetchImageBlob` also has no R2-mirror fallback — moot while
 > the bucket has no CORS policy.
+
+> **Follow-up same day — pushed and deploy verified end to end.** Commits `27699fa` and
+> `37a3b45` are live on `immuno-verse.com`. Verified four ways rather than by assuming a
+> green push: the live bytes of `index.html` and `reviewers/index.html` are **SHA256-identical
+> to `37a3b45`**; `demo/` still serves the old code, which proves these are real per-page
+> reads and not one cached response; `/` serves the new code; and the live page was opened in
+> a browser, where it renders with **no page-load JS errors**, `IMG_PROXY` evaluates to
+> boolean `true`, and the deployed `_proxiedFetch` carries both guards. Three distinct AML
+> SVG fetches each returned `null` and fell back to the static `<img>` — the guard working as
+> intended on the live reviewer page.
+>
+> That browser run produced one finding worth more than the verification itself: **a browser
+> reports these proxy failures completely differently from `curl`**, including a CORS error
+> that reads like a portal misconfiguration but is Deno's suspension. Written up under
+> *CORS proxies → A browser sees these failures differently from curl*, together with the
+> measurement showing that **raising the 6 s cap does not recover the Worker** — a plausible
+> fix that was tested and is wrong.
 
 **Not touched:** `demo/`, per its standing pin — it still uses a single-proxy
 `IMG_PROXY = '…workers.dev/?url='` string (a real URL there, not a boolean).
