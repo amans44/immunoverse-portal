@@ -26,7 +26,7 @@ import sys
 import time
 import urllib.request
 import zipfile
-from collections import defaultdict
+from collections import defaultdict, Counter
 from pathlib import Path
 
 # === CONFIGURATION ===
@@ -638,30 +638,319 @@ def parse_variant_entries(src):
     return out
 
 
-# UniProt mnemonic organism-code suffixes seen in this dataset. Most rows lack an
-# OS= field, so we map the name-stem suffix to a human-readable label.
+# UniProt mnemonic organism-code suffixes seen in this dataset, mapped to a clean,
+# properly spaced label. This table is the DISPLAY SOURCE OF TRUTH for any code it
+# lists; `OS=` is used only for codes it does not (see parse_pathogen_entry).
+#
+# ⚠⚠ THE MNEMONIC IS GENUS+SPECIES, NOT A WORD YOU CAN GUESS. `NIACI` said
+# "Neisseria cinerea" here until 2026-12-17 — a plausible expansion of N-I-A-C-I,
+# and wrong: it is NIA+CI = *Niallia circulans*, proven by 86 rows of this very
+# dataset carrying `OS=Nialliacirculans OX=1397`. *Neisseria cinerea* would be
+# NEICI. The error survived because the neighbouring codes really are Neisseria
+# (NEIMU/NEIMA), so it pattern-matched; 109 peptide rows in ESCA/OV/STAD were
+# served under the wrong genus — in fact the wrong phylum (Niallia, ex-Bacillus,
+# is a Gram-positive firmicute; Neisseria is a Gram-negative proteobacterium).
+# Reported by Frank while proofreading the manuscript.
+#
+# ⭐ NEVER add or edit a row here from the look of the code. Take the name from a
+# row's own `OS=`/`OX=` and record the taxid. `check_organism_codes()` runs every
+# build and will contradict you if you guess.
+#
+# ⭐ EVERY taxid below was confirmed against UniProt's own taxonomy service
+# (rest.uniprot.org/taxonomy/<taxid>.json), whose `mnemonic` field returns the very code
+# used as the key here -- so the code->organism pairing is checked against the authority
+# that mints the codes, not inferred from the name. Re-verify the same way before you
+# change a row; the peptide accessions themselves are TrEMBL and go inactive, so they
+# cannot be used for this.
+# Codes measured present in the data, with the NCBI taxid each row's OX= carries:
 ORGANISM_CODES = {
-    'FUSNU': 'Fusobacterium nucleatum',
-    'HELPY': 'Helicobacter pylori',
-    'NEIMU': 'Neisseria mucosa',
-    'NEIMA': 'Neisseria meningitidis',
-    'NIACI': 'Neisseria cinerea',
-    'HCMV':  'Human cytomegalovirus',
-    'HCMVM': 'Human cytomegalovirus (Merlin)',
-    'HCMVA': 'Human cytomegalovirus (AD169)',
-    'HHV1':  'Human herpesvirus 1',
-    'HHV4':  'Epstein-Barr virus',
-    'HHV5':  'Human cytomegalovirus',
-    'HPV16': 'Human papillomavirus 16',
-    'HPV18': 'Human papillomavirus 18',
-    'HBV':   'Hepatitis B virus',
-    'HCV':   'Hepatitis C virus',
-    '9BACT': 'Unclassified Bacteria',
-    '9CLOT': 'Unclassified Clostridium',
-    '9VIRU': 'Unclassified Virus',
-    '9FIRM': 'Unclassified Firmicutes',
-    '9GAMM': 'Unclassified Gammaproteobacteria',
+    #  code       human label                                  NCBI taxid (from OX=)
+    'FUSNU': ('Fusobacterium nucleatum',                      1316586),   # strain CTI-5
+    'NIACI': ('Niallia circulans',                            1397),      # ex-Bacillus circulans
+    'HELPJ': ('Helicobacter pylori',                          85963),     # strain J99/ATCC 700824
+    'HCMVM': ('Human cytomegalovirus (Merlin)',               295027),
+    'HCMVA': ('Human cytomegalovirus (AD169)',                10360),
+    'EBVB9': ('Epstein-Barr virus (B95-8)',                   10377),
+    'HBVCJ': ('Hepatitis B virus (genotype C, ayr)',          928302),
+    'HBVC1': ('Hepatitis B virus (genotype C, adr)',          482133),
+    'HBVD3': ('Hepatitis B virus (genotype D, ayw)',          490133),
+    'HPV16': ('Human papillomavirus type 16',                 333760),
+    'HPV18': ('Human papillomavirus type 18',                 333761),
+    # ⚠ UniProt's "9XXXX" codes are UNCLASSIFIED-at-rank buckets, not species. Each
+    # happens to carry exactly one species in this dataset (verified: one OS= and one
+    # OX= per code), so naming them is more useful than "Unclassified Bacteria" — but
+    # that is a property of today's data, not of the code. `check_organism_codes()`
+    # warns if a second species ever appears under one, at which point revert the row
+    # to the generic label rather than picking a winner.
+    '9CLOT': ('Clostridium intestinale',                      36845),
+    '9BACT': ('Campylobacter ureolyticus',                    883165),    # strain ACS-301-V-Sch3
+    # Codes NOT currently present in the data, kept because upstream may emit them.
+    # taxid None = never seen here, so check_organism_codes cannot verify them; if one
+    # starts appearing, the guard will ask you to record its taxid.
+    'HELPY': ('Helicobacter pylori',                          None),
+    'NEIMU': ('Neisseria mucosa',                             None),
+    'NEIMA': ('Neisseria meningitidis',                       None),
+    'NEICI': ('Neisseria cinerea',                            None),      # what NIACI was mistaken for
+    'HCMV':  ('Human cytomegalovirus',                        None),
+    'HHV1':  ('Human herpesvirus 1',                          None),
+    'HHV4':  ('Epstein-Barr virus',                           None),
+    'HHV5':  ('Human cytomegalovirus',                        None),
+    'HBV':   ('Hepatitis B virus',                            None),
+    'HCV':   ('Hepatitis C virus',                            None),
+    '9VIRU': ('Unclassified Virus',                           None),
+    '9FIRM': ('Unclassified Firmicutes',                      None),
+    '9GAMM': ('Unclassified Gammaproteobacteria',             None),
 }
+
+
+def organism_label(code):
+    """Curated display name for a UniProt mnemonic, or '' if we have none."""
+    entry = ORGANISM_CODES.get(code)
+    return entry[0] if entry else ''
+
+
+def organism_taxid(code):
+    """NCBI taxid this label was VERIFIED against, or None if never seen in the data."""
+    entry = ORGANISM_CODES.get(code)
+    return entry[1] if entry else None
+
+
+_BUCKET_CODES = ('9BACT', '9CLOT', '9VIRU', '9FIRM', '9GAMM')
+
+
+#  Organism identity learned from the data by derive_organism_names(), keyed by UniProt
+#  mnemonic: {code: (label, taxid, raw_os, bare_rows)}. main() fills this before any
+#  pathogen row is parsed. Left empty (direct calls, tests, a cancer parsed in isolation)
+#  parse_pathogen_entry just falls back to ORGANISM_CODES -- degraded, never wrong.
+_LEARNED_ORGANISMS = {}
+
+
+def set_learned_organisms(learned):
+    """Install the data-derived organism map for this build."""
+    _LEARNED_ORGANISMS.clear()
+    _LEARNED_ORGANISMS.update(learned or {})
+
+
+def split_squashed_binomial(code, squashed):
+    """Restore the genus/species space in a space-stripped OS= value, using the
+    UniProt mnemonic as the key. Returns a spaced name, or '' if it cannot be done.
+
+    Upstream strips the spaces out of OS=, so "Niallia circulans" arrives as
+    "Nialliacirculans" and the genus/species break falls between two lowercase
+    letters, where no regex can find it. But the mnemonic ITSELF encodes where it
+    is: UniProt builds the code as the first 3 letters of the genus plus the first
+    2 of the species (the 5th char is sometimes a strain marker instead). So
+    NIACI = NIA + CI tells us the species starts at the "ci" in "...liacirculans",
+    and the name reassembles exactly.
+
+    ⭐ This is what makes the organism parse self-correcting: it reads the identity
+    out of the row rather than out of a hand-written table someone had to guess at.
+    NIACI was wrong in that table for years precisely because a human expanded the
+    mnemonic by eye.
+
+    It returns '' rather than guessing when the mnemonic does not fit the name --
+    which is also how viral codes exclude themselves (HCMVM does not prefix
+    "Humancytomegalovirus"), since they are not genus+species at all.
+    """
+    if not code or not squashed or len(code) < 4 or not code[:3].isalpha():
+        return ''
+    low = squashed.lower()
+    genus_pre = code[:3].lower()
+    if not low.startswith(genus_pre):
+        return ''          # mnemonic and name disagree -> not a binomial we can trust
+    # Prefer the 2-letter species prefix; fall back to 1 letter when char 5 is a
+    # strain marker (HELPJ = HELicobacter Pylori J99).
+    for sp in (code[3:5].lower(), code[3:4].lower()):
+        if not sp or not sp.isalpha():
+            continue
+        start = len(genus_pre) + 1          # a genus is longer than its 3-letter prefix
+        idx = low.find(sp, start)
+        if idx > start:
+            genus, species = squashed[:idx], squashed[idx:]
+            # Break a trailing strain token off too: "nucleatumCTI-5" -> "nucleatum CTI-5".
+            species = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', species)
+            return f'{genus} {species}'
+    return ''
+
+
+def derive_organism_names(enhanced_files):
+    """Learn code -> (display name, taxid) from the data's own OS=/OX= fields.
+
+    THE POINT OF THIS FUNCTION. A pathogen row names its organism in one of two
+    ways: a full `OS=...OX=...` block, or a bare `ACC_CODE` stem with neither. The
+    build used to serve those two shapes from two different sources -- the stem from
+    a hand-maintained table, the block from the raw string -- so one organism could
+    appear under two labels, and a mistyped table row shipped a wrong genus on every
+    bare-stem peptide. Instead, read the identity ONCE from the rows that do carry
+    it, and give every row of that code the same answer. The 109 NIACI peptides with
+    no OS= are then named by their own 86 siblings that have it, with no human in the
+    loop and nothing to keep in sync.
+
+    ORGANISM_CODES stays, demoted to two honest jobs: preferred spelling when it
+    agrees with the data (it trims strain suffixes and reads better), and the only
+    source for codes that carry no OS= anywhere in the dataset.
+    """
+    stem = re.compile(r'^([A-Z0-9]+)_([A-Z0-9]{3,5})')
+    names = defaultdict(Counter)      # code -> squashed OS= -> rows
+    taxids = defaultdict(Counter)     # code -> OX= -> rows
+    bare = Counter()                  # code -> rows with no OS= at all
+    for path in enhanced_files:
+        try:
+            fh = open(path, 'r', encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        with fh:
+            for row in csv.DictReader(fh, delimiter='\t'):
+                if (row.get('typ') or '').strip() != 'pathogen':
+                    continue
+                head = (row.get('source') or '').split(';', 1)[0]
+                parts = head.split('|')
+                rest = parts[2] if len(parts) > 2 else head
+                m = stem.match(rest)
+                if not m:
+                    continue
+                code = m.group(2)
+                os_m = re.search(r'OS=([^=]+?)(?=[A-Z]{2}=|$)', rest)
+                ox_m = re.search(r'OX=(\d+)', rest)
+                if os_m:
+                    names[code][os_m.group(1).strip()] += 1
+                else:
+                    bare[code] += 1
+                if ox_m:
+                    taxids[code][ox_m.group(1)] += 1
+
+    learned = {}
+    for code in set(names) | set(bare):
+        observed = names[code].most_common(1)
+        raw = observed[0][0] if observed else ''
+        taxid = taxids[code].most_common(1)[0][0] if taxids[code] else None
+        curated, curated_taxid = ORGANISM_CODES.get(code, ('', None))
+        #  Preference order: a curated spelling the data agrees with, then the name
+        #  the data itself gives (space-restored via the mnemonic), then curated with
+        #  no taxid to check it against, then the raw squashed string, then the code.
+        if curated and taxid and str(curated_taxid) == taxid:
+            label = curated
+        elif raw:
+            label = split_squashed_binomial(code, raw) or curated or raw
+        else:
+            label = curated or code
+        learned[code] = (label, taxid, raw, bare[code])
+    return learned
+
+
+def check_organism_codes(enhanced_files):
+    """Warn when ORGANISM_CODES contradicts the OS=/OX= evidence in the raw data.
+
+    This exists because `NIACI` read "Neisseria cinerea" for the lifetime of the
+    portal while 86 rows of the same dataset carried `OS=Nialliacirculans OX=1397`.
+    Nothing compared the two, so 109 peptide rows went out under the wrong genus
+    until a collaborator proof-reading the manuscript happened to notice. The map is
+    hand-maintained and the mnemonics look guessable, so the only durable defence is
+    to check it against the data on every build.
+
+    Three distinct warnings, because they need different fixes:
+      - CONTRADICTS  the table disagrees with OS= -> the table is probably wrong
+      - unlisted     a code with no table entry  -> readers may see a raw mnemonic
+      - ambiguous    one code, several species   -> an "unclassified" bucket that can
+                     no longer carry a single specific name (revert it to generic)
+
+    ⚠ LIMIT, know it before trusting a clean run: the TAXID is what gets verified, so a
+    label whose text is wrong but whose taxid is right passes silently. That is an
+    acceptable blind spot because every realistic way of reintroducing the NIACI error is
+    still caught -- guessing a name leaves taxid None (caught), a guessed taxid mismatches
+    OX= (caught), and omitting the code entirely is caught -- whereas a name/taxid
+    comparison by text fired on 6 of 13 correct codes and would have been ignored.
+
+    Like check_cohort_size, deliberately warnings: the daily rebuild must keep
+    shipping. Returns the evidence map so callers/tests can assert on it.
+    """
+    stem = re.compile(r'^([A-Z0-9]+)_([A-Z0-9]{3,5})')
+    evidence = defaultdict(lambda: defaultdict(set))   # code -> name -> {taxids}
+    no_os = Counter()
+    for path in enhanced_files:
+        try:
+            fh = open(path, 'r', encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        with fh:
+            for row in csv.DictReader(fh, delimiter='\t'):
+                if (row.get('typ') or '').strip() != 'pathogen':
+                    continue
+                head = (row.get('source') or '').split(';', 1)[0]
+                parts = head.split('|')
+                rest = parts[2] if len(parts) > 2 else head
+                m = stem.match(rest)
+                if not m:
+                    continue
+                code = m.group(2)
+                os_m = re.search(r'OS=([^=]+?)(?=[A-Z]{2}=|$)', rest)
+                ox_m = re.search(r'OX=(\d+)', rest)
+                if os_m:
+                    evidence[code][os_m.group(1).strip()].add(ox_m.group(1) if ox_m else '?')
+                else:
+                    no_os[code] += 1
+
+    problems = 0
+    for code in sorted(set(evidence) | set(no_os)):
+        names = sorted(evidence.get(code, {}))
+        observed = {t for n in names for t in evidence[code][n] if t != '?'}
+        entry = ORGANISM_CODES.get(code)
+        if entry is None:
+            if no_os[code]:
+                # Only these rows actually reach a reader as a bare mnemonic.
+                print(f'    [WARN] organism code {code!r} is not in ORGANISM_CODES and '
+                      f'{no_os[code]} row(s) carry no OS= - those rows will display the '
+                      f'raw code. Evidence from other rows: {names or "none"} '
+                      f'taxid {sorted(observed) or "none"}')
+                problems += 1
+            continue
+        label, known_taxid = entry
+        if len(names) > 1 and code in _BUCKET_CODES:
+            print(f'    [WARN] organism code {code!r} now covers {len(names)} species '
+                  f'({names[:3]}) but is labelled {label!r}. It is an unclassified bucket - '
+                  f'revert it to a generic label rather than naming one of them.')
+            problems += 1
+            continue
+        #  ⭐ COMPARE TAXIDS, NOT NAMES. An earlier version of this guard compared the
+        #  label against OS= as text and fired on 6 of 13 codes -- because OS= carries
+        #  filler the curated label drops ("...virus(strainAD169)" vs "...virus (AD169)",
+        #  "genotypeCsubtypeadr" vs "genotype C, adr"). A checker that cries wolf is
+        #  precisely how the NIACI error survived for years, so the comparison has to be
+        #  exact. OX= is an unambiguous NCBI identifier; the human label is then free to
+        #  read well without tripping anything.
+        #  ⭐ THE CHECK THAT NEEDS NO TAXID AT ALL. UniProt builds the mnemonic from the
+        #  organism's own name, so a curated label that cannot produce its own code is
+        #  self-evidently wrong -- "Neisseria cinerea" yields NEICI, never NIACI. This
+        #  would have caught the original error on the day it was typed, with no OX= and
+        #  no network lookup, and it closes the one hole the taxid check leaves open (a
+        #  wrong name paired with a right taxid). Silent for viral and 9XXXX codes,
+        #  which are not genus+species and whose split the function declines.
+        for name in names:
+            if split_squashed_binomial(code, name) and not split_squashed_binomial(
+                    code, label.replace(' ', '')):
+                print(f'    [WARN] organism code {code!r} is labelled {label!r}, but that '
+                      f'name does not yield the mnemonic {code!r} (UniProt builds it from '
+                      f'genus+species). The data says OS={name!r}. ORGANISM_CODES is '
+                      f'probably WRONG - expand the code from the data, never by eye.')
+                problems += 1
+                break
+        if not observed:
+            continue
+        if known_taxid is None:
+            print(f'    [WARN] organism code {code!r} is labelled {label!r} with no taxid '
+                  f'recorded, but the data now carries OX={sorted(observed)} ({names[:1]}). '
+                  f'Confirm the label and record the taxid in ORGANISM_CODES.')
+            problems += 1
+        elif str(known_taxid) not in observed:
+            print(f'    [WARN] organism code {code!r} is labelled {label!r} (taxid '
+                  f'{known_taxid}) but the data says OX={sorted(observed)} -> {names[:1]}. '
+                  f'ORGANISM_CODES is probably WRONG. Do not guess the expansion; take '
+                  f'the name from OS= and record the taxid.')
+            problems += 1
+    if not problems:
+        print(f'    [ok] organism codes agree with OS=/OX= evidence '
+              f'({len(evidence)} code(s) cross-checked)')
+    return evidence
 
 
 def parse_pathogen_entry(src):
@@ -694,11 +983,34 @@ def parse_pathogen_entry(src):
     # UniProt organism codes are 3-5 chars — cap at 5 so we don't eat into
     # the protein description (e.g. "FUSNU" + "DUF4132..." would greedy-match).
     code = ''
+    organism_from_table = False
     m = re.match(r'^([A-Z0-9]+)_([A-Z0-9]{3,5})', protein)
     if m:
         code = m.group(2)
-        if not organism:
-            organism = ORGANISM_CODES.get(code, code)
+        #  ⭐ THE TABLE WINS over OS= for any code it lists. It used to be the other way
+        #  round -- OS= first, table only as a fallback -- which split every organism into
+        #  TWO labels depending on whether a given row happened to carry OS=:
+        #    "Fusobacterium nucleatum" (601 rows) AND "Fusobacteriumnucleatum CTI-5" (252)
+        #    "Niallia circulans"       (109)      AND "Nialliacirculans"             (86)
+        #    "Unclassified Clostridium" (75)      AND "Clostridiumintestinale"       (62)
+        #  So the atlas advertised ~23 microbes while containing ~11, and any count or
+        #  filter keyed on organism was wrong for nearly every pathogen. The raw OS= value
+        #  is space-stripped upstream ("OS=Nialliacirculans") and NO regex can restore the
+        #  genus/species break -- it falls between two lowercase letters -- so the curated
+        #  label is the only clean source. OS= still serves codes the table lacks.
+        #  Learned-from-data first, curated table second, raw OS= third. The learned
+        #  entry already folds in the curated spelling where the taxids agree, so this
+        #  single lookup gives every row of a code the SAME answer whether or not that
+        #  particular row carried OS=. That identity -- one code, one label -- is the
+        #  thing the old two-path version could not promise.
+        if code in _LEARNED_ORGANISMS:
+            organism = _LEARNED_ORGANISMS[code][0]
+            organism_from_table = True
+        elif code in ORGANISM_CODES:
+            organism = organism_label(code)
+            organism_from_table = True
+        elif not organism:
+            organism = code
         # Strip the accession_code prefix so `protein` reads as a description,
         # or stays empty for the minimal form (name==stem).
         if protein == m.group(0):
@@ -715,14 +1027,28 @@ def parse_pathogen_entry(src):
         return s
     if protein:
         protein = _respace(protein)
-    if organism:
+    #  ⚠ Only ever respace an organism name that came from the raw squashed OS= field.
+    #  A curated label is already correct, and _respace BREAKS it: the digit rule turns
+    #  "(AD169)" into "(AD 169)", "(B95-8)" into "(B 95-8)" and "J99" into "J 99" -- which
+    #  is exactly how the old build shipped "Human cytomegalovirus (AD 169)".
+    if organism and not organism_from_table:
         organism = _respace(organism)
+    #  ⭐ Ship the identity alongside the label. `organism` is a trimmed display name
+    #  ("Fusobacterium nucleatum", not "...CTI-5"), so without these two fields the strain
+    #  detail and the means of checking the label would both be lost. `taxid` is the
+    #  authoritative NCBI id; `organismRaw` is what the row itself said. Anyone can now
+    #  audit a label without rerunning the build -- which is what was missing when NIACI
+    #  said "Neisseria cinerea" and nothing in the output contradicted it.
+    learned = _LEARNED_ORGANISMS.get(code)
     return {
         'accession': accession,
         'protein': protein,
         'organism': organism,
         'code': code,
         'gene': gene,
+        'taxid': (learned[1] if learned else None) or (
+            str(organism_taxid(code)) if organism_taxid(code) else ''),
+        'organismRaw': (learned[2] if learned else ''),
     }
 
 
@@ -1436,6 +1762,20 @@ def main():
             "  doing so would silently blank the portal's PRIME column.\n"
             "  To rebuild without PRIME on purpose: IMMUNOVERSE_ALLOW_NO_PRIME=1\n"
         )
+
+    #  Cross-check the hand-maintained organism table against the data before any
+    #  pathogen row is written, so a wrong mnemonic is shouted about at the top of the
+    #  build log rather than discovered by a reader of the paper. See the NIACI note on
+    #  ORGANISM_CODES for why this guard exists.
+    print('Deriving pathogen organism names from the data (OS=/OX=)...')
+    _enhanced = sorted(EXTRACTED_DIR.glob('*_final_enhanced.txt'))
+    _learned = derive_organism_names(_enhanced)
+    set_learned_organisms(_learned)
+    for _c, (_lab, _tax, _raw, _bare) in sorted(_learned.items()):
+        print(f'    {_c:<6} -> {_lab}' + (f'  (taxid {_tax})' if _tax else '')
+              + (f'  [{_bare} row(s) had no OS= and are named from their siblings]'
+                 if _bare else ''))
+    check_organism_codes(_enhanced)
 
     print('Resolving transcript -> gene via Ensembl REST (cached)...')
     transcript_map = resolve_transcript_genes(EXTRACTED_DIR)

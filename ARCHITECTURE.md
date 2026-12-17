@@ -766,6 +766,85 @@ a `.png`.
 
 ## Change log
 
+### 2026-12-17 (pathogens) — `NIACI` was served as the wrong genus; organism naming now reads from the data, not a hand-typed table
+
+**Frank, proofreading the manuscript, reported that *Niallia circulans* peptides were
+sometimes labelled as another strain** and gave three examples: `VTDTWPKPWLF` (wrong),
+`TVFLNTGVVF` (wrong), `KAAGGVRVT` (correct). All three are the same organism in the raw
+data — UniProt mnemonic `_NIACI`.
+
+`integrate_data.py` held `'NIACI': 'Neisseria cinerea'`. **That was simply wrong.**
+`NIACI` is NIA+CI = ***Niallia circulans*** (ex-*Bacillus circulans*), confirmed by
+UniProt's own taxonomy service: `rest.uniprot.org/taxonomy/1397` returns
+`mnemonic: NIACI, scientificName: Niallia circulans`. *Neisseria cinerea* is `NEICI`.
+The error almost certainly came from expanding the code by eye — its neighbours in the
+table really are *Neisseria* (`NEIMU`, `NEIMA`). Not a near-miss: *Niallia* is a
+Gram-positive firmicute, *Neisseria* a Gram-negative proteobacterium.
+
+**Why "sometimes".** The table was consulted *only* for rows with no `OS=` field. Frank's
+"correct" peptide carries `OS=Nialliacirculans OX=1397` and bypassed it. One organism, two
+code paths, two answers — **109 rows in ESCA/OV/STAD went out under the wrong genus.**
+
+**The wider damage that example exposed.** Auditing all 1,347 pathogen rows against the
+data's own `OS=`/`OX=`, the two paths had split **nine organisms across two labels each**:
+
+| | | |
+|---|---|---|
+| `Fusobacterium nucleatum` 601 | + | `Fusobacteriumnucleatum CTI-5` 252 |
+| `Neisseria cinerea` 109 ❌ | + | `Nialliacirculans` 86 |
+| `Unclassified Clostridium` 75 | + | `Clostridiumintestinale` 62 |
+| `Unclassified Bacteria` 57 | + | `Campylobacterureolyticus ACS-301-V-Sch 3 b` 9 |
+
+So the atlas advertised **23 microbes while containing 13**, and any count or filter keyed
+on organism was wrong for nearly every pathogen — "how many *F. nucleatum* peptides?" had
+two answers, 601 or 853. Three labels were raw mnemonics (`HBVCJ`, `HBVD 3`, `EBVB 9`).
+The `_respace` heuristic also inserted spaces before digits (`AD169` → `AD 169`) while
+failing to insert the one that mattered, between genus and species.
+
+#### The fix: derive identity from the data, keep the table for spelling only
+
+Correcting the one row was not enough — the next mistyped mnemonic would do this again.
+
+- **`derive_organism_names()`** reads `OS=`/`OX=` from the rows that carry them and gives
+  **every** row of that code the same answer. The 109 bare-stem NIACI peptides are now
+  named by their own 86 siblings, with nothing to keep in sync. *Verified: deleting
+  `NIACI` from `ORGANISM_CODES` entirely still yields "Niallia circulans".*
+- **`split_squashed_binomial()`** restores the space upstream strips out, using the
+  mnemonic as the key: `NIACI` says the species starts at the `ci` in `...liacirculans`.
+  No regex can find that break — it falls between two lowercase letters. ⭐ It **refuses**
+  a name its own mnemonic contradicts (`NIACI` + `Neisseriacinerea` → `''`), so the parse
+  now structurally rejects this error class. Viral codes exclude themselves the same way.
+- **`check_organism_codes()`** runs every build (like `check_cohort_size`) and warns three
+  ways: the curated name cannot produce its own mnemonic; the taxid contradicts `OX=`; a
+  code is unlisted and has bare-stem rows. ⚠ An earlier version compared *names* as text
+  and fired on **6 of 13 correct codes** — filler like `(strain...)`/`subtype` that clean
+  labels drop. A checker that cries wolf is how the original error survived, so the
+  comparison is now the taxid, which is exact.
+- **`ORGANISM_CODES` is now `{code: (label, taxid)}`** — every taxid confirmed against
+  UniProt's taxonomy service, which returns the very mnemonic used as the key. The peptide
+  accessions cannot serve for this: they are TrEMBL and `A0A553SSK7` is already *inactive*.
+- **The drawer now carries `taxid` and `organismRaw`** on all 1,347 rows, so a label can be
+  audited without rerunning the build — which is exactly what was missing while `NIACI`
+  read "Neisseria cinerea" and no output contradicted it.
+
+**Result: 23 labels → 13, one per organism, 1,347 rows preserved, no squashed binomials,
+no raw mnemonics.** Corrected counts: *F. nucleatum* 853, *N. circulans* 195,
+*C. intestinale* 137, *C. ureolyticus* 66.
+
+⚠ **For the manuscript:** if the paper names *Neisseria cinerea* among microbial sources,
+or quotes per-microbe counts or a distinct-microbe count taken from this field, those
+figures came from the broken labels and need rechecking against the table above.
+
+⚠ **Known limit:** the taxid is what gets verified, so a label whose *text* is wrong but
+whose taxid is right passes silently. Accepted: every realistic reintroduction is still
+caught (a guessed name leaves taxid `None`; a guessed taxid mismatches `OX=`; an omitted
+code is reported), and the mnemonic check catches the specific NIACI shape with no taxid
+at all.
+
+**Also in this rebuild, unrelated:** `transcriptMeta` start/end coordinates shifted in
+several `_detail` files and one peptide gained coordinates it previously lacked. That is
+the Ensembl REST resolution refreshing, not the organism work — it happens on any rebuild.
+
 ### 2026-12-17 (later) — proxy order investigated and left alone; the "recovered" reading was a caching artefact
 
 Follow-up to the entry below, which left the Cloudflare Worker degraded as "still open".
@@ -1077,6 +1156,48 @@ bracket, so lncRNA, Pseudogene and Intron retention stand alone.
 | `intron_retention` | Intron retention |
 | `fusion` | Fusion (Gene fusion) |
 | `pathogen` | Pathogen (Microbial / viral) |
+
+#### Pathogen organism naming (read before touching `ORGANISM_CODES`)
+
+A pathogen row names its organism in one of two shapes: a full
+`tr|ACC|NAME OS=... OX=... GN=...` block, or a bare `tr|ACC|ACC_CODE` stem with neither.
+The 5-char suffix is a **UniProt mnemonic** — first 3 letters of the genus, next 2 of the
+species (the 5th is sometimes a strain marker: `HELPJ` = **HEL**icobacter **P**ylori
+**J**99).
+
+**Identity comes from the data, not from the table.** `derive_organism_names()` collects
+`OS=`/`OX=` from the rows of each code that carry them, and every row of that code —
+bare stem included — gets that one answer. `ORGANISM_CODES` supplies only the preferred
+*spelling* where its taxid agrees, plus the sole fallback for codes that carry no `OS=`
+anywhere.
+
+⚠⚠ **Never add or edit an `ORGANISM_CODES` row by expanding the mnemonic by eye.** That is
+precisely how `NIACI` read "Neisseria cinerea" (NIA+CI is *Niallia circulans*) and shipped
+the wrong genus on 109 peptides until a collaborator caught it while proofreading the
+manuscript. Confirm against `https://rest.uniprot.org/taxonomy/<taxid>.json`, whose
+`mnemonic` field returns the code itself, and record the taxid in the row. Peptide
+accessions will **not** do: they are TrEMBL and go inactive (`A0A553SSK7` already has).
+
+`check_organism_codes()` runs on every build and prints `[ok]` or a `[WARN]` per problem.
+**Treat a WARN here as a release blocker for pathogen rows** — it means the portal is about
+to publish an organism the data contradicts.
+
+| Guard | Catches |
+|---|---|
+| mnemonic vs. label | a curated name that cannot produce its own code (needs no taxid) |
+| taxid vs. `OX=` | a wrong or guessed taxid |
+| unlisted code | a code with bare-stem rows and no entry → readers would see a raw mnemonic |
+| bucket split | a `9XXXX` unclassified code that now holds more than one species |
+
+The 13 codes present as of 2026-12-17, all taxid-verified: `FUSNU` `NIACI` `HELPJ`
+`HCMVM` `HCMVA` `EBVB9` `HBVCJ` `HBVC1` `HBVD3` `HPV16` `HPV18` `9CLOT` `9BACT`.
+`9CLOT`/`9BACT` are UniProt *unclassified* buckets given specific names only because each
+currently holds exactly one species — if that stops being true, revert them to the generic
+label rather than picking a winner.
+
+Display names trim the strain suffix (`Fusobacterium nucleatum`, not `...CTI-5`); the full
+detail stays in the drawer's `organismRaw`, and `taxid` pins the exact strain.
+
 
 **The KEYS did not change, and must not.** They appear in shareable URLs
 (`#explorer?class=ERV`), saved searches, view history and CSV exports. Only labels
