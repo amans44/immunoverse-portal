@@ -6076,7 +6076,16 @@ async function _proxiedFetch(targetUrl) {
   for (const proxy of IMG_PROXIES) {
     try {
       const r = await fetch(proxy + encodeURIComponent(targetUrl));
-      if (r.ok) return r;
+      if (!r.ok) continue;
+      // A 200 is not proof we got the figure: when NYU bounces a proxy's
+      // egress IP it answers 200 with its "Login to InsideHealth" HTML page.
+      // Every target here is a figure (svg/png), so an HTML body is a failure.
+      const ct = (r.headers.get('content-type') || '').toLowerCase();
+      if (ct.indexOf('text/html') === 0) {
+        console.warn('proxy returned HTML instead of the figure:', proxy, targetUrl);
+        continue;
+      }
+      return r;
     } catch (e) {
       console.warn('proxy fetch failed:', proxy, e);
     }
@@ -6406,8 +6415,14 @@ async function fetchSvgIfExists(svgUrl) {
         try { localStorage.setItem(SVG_EXISTS_KEY(svgUrl), JSON.stringify({t: Date.now(), exists: false})); } catch (e) {}
         return null;
       }
+      const text = await r.text();
+      // Belt and braces: only hand back something that is actually an SVG.
+      if (!/<svg[\s>]/i.test(text.slice(0, 2000))) {
+        console.warn('SVG fetch returned non-SVG content', svgUrl);
+        return null;
+      }
       try { localStorage.setItem(SVG_EXISTS_KEY(svgUrl), JSON.stringify({t: Date.now(), exists: true})); } catch (e) {}
-      return await r.text();
+      return text;
     } catch (e) {
       console.warn('SVG fetch failed', svgUrl, e);
       return null;
@@ -7608,7 +7623,10 @@ function mountInteractiveSvg(host, svgText, opts) {
     svgEl = doc.documentElement;
     if (svgEl.querySelector('parsererror')) throw new Error('SVG parse error');
   } catch (e) {
-    host.innerHTML = `<div class="svg-error">Failed to parse SVG: ${e.message}</div>`;
+    // Leave the host untouched: it still holds the plain <img> (SVG, then PNG,
+    // then R2 mirror), which is a working figure. Replacing it with an error
+    // box is what blanked percentile + spectrum when the proxies went bad.
+    console.warn('[iv-svg] interactive mount skipped:', opts.filename || '', e.message);
     return null;
   }
 

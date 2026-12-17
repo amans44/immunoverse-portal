@@ -634,7 +634,7 @@ const IMG_PROXIES = [
 const IMG_PROXY = IMG_PROXIES[0]; // kept for truthy checks elsewhere
 ```
 
-`_proxiedFetch(targetUrl)` iterates the array; first proxy to return a 2xx wins.
+`_proxiedFetch(targetUrl)` iterates the array; first proxy to return a 2xx **that is not `text/html`** wins. A 200 alone is not trusted: when NYU bounces a proxy's egress IP it answers 200 with its "Login to InsideHealth" Drupal page (see change log 2026-12-17). `fetchSvgIfExists` additionally requires the body to contain `<svg`, and `mountInteractiveSvg` never overwrites its host on a parse failure — the plain `<img>` chain (SVG → PNG → R2) stays in place.
 
 `demo/index.html` still uses a single `IMG_PROXY = 'https://immunoverse-proxy.amansharma-e44.workers.dev/?url='`. `reviewers/index.html` now uses the same multi-proxy `IMG_PROXIES` array as root (refreshed 2026-08-06).
 
@@ -704,6 +704,37 @@ const IMG_PROXY = IMG_PROXIES[0]; // kept for truthy checks elsewhere
 ---
 
 ## Change log
+
+### 2026-12-17 — "Failed to parse SVG" blanked the percentile + spectrum figures
+
+**Symptom:** in the peptide drawer, *Peptide intensity percentile* and *MS/MS spectrum*
+showed `Failed to parse SVG: SVG parse error` with no figure at all (no PNG either).
+Rank-abundance, which has no `data-svg-kind`, was unaffected.
+
+**Cause — both CORS proxies were bad at once, and the code trusted a 200:**
+1. Deno proxy (primary): `503 USAGE_EXCEEDED` — the Deno Deploy app is suspended for
+   exceeding its usage limit.
+2. Cloudflare Worker (fallback): `200 text/html` — NYU served it the 9,954-byte
+   "Login to InsideHealth" Drupal page instead of the figure (the same
+   Cloudflare→NYU misrouting noted under *Why two proxies*).
+3. `_proxiedFetch` only checked `r.ok`, so that HTML was returned as the "SVG".
+4. `mountInteractiveSvg` failed to parse it and replaced the wrap's `innerHTML` with
+   the error box — destroying the `<img>` that was already showing the figure
+   straight from NYU. That is why the PNG fallback never appeared.
+
+NYU itself was fine throughout (direct SVG/PNG URLs return 200 with the right type).
+
+**Fix (`index.html`, client only):** `_proxiedFetch` skips `text/html` responses;
+`fetchSvgIfExists` returns null unless the body contains `<svg`; `mountInteractiveSvg`
+logs and returns null on parse failure without touching the host. Net effect when the
+proxies are down: the static figure stays, only the interactive upgrade is skipped.
+The PNG download button had the same flaw (it saved the login page as `.png`); it now
+falls through to "open in new tab".
+
+**Still open (not code):** the Deno proxy is suspended and the Cloudflare Worker gets
+the login page, so the interactive SVG view and one-click PNG download stay degraded
+until one proxy is restored. `reviewers/` and `demo/` carry the old code until their
+next manual refresh.
 
 ### 2026-12-15 — HLA detection-frequency denominators excluded the unsearched phase-2 cohort
 
