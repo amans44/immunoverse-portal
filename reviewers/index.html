@@ -6070,7 +6070,11 @@ const IMG_PROXIES = [
   'https://immunoverse-proxy.amans44.deno.net/?url=',
   'https://immunoverse-proxy.amansharma-e44.workers.dev/?url=',
 ];
-const IMG_PROXY = IMG_PROXIES[0]; // kept for the truthy checks below
+// ⚠ A BOOLEAN, not a URL. All three uses below are truthy "is any proxy
+// configured at all" checks. It was `IMG_PROXIES[0]` until 2026-12-17, which
+// read like "the proxy to use", so reordering the list silently repointed it
+// and invited a direct `fetch(IMG_PROXY + url)` that skips the fallback chain.
+const IMG_PROXY = IMG_PROXIES.length > 0;
 
 async function _proxiedFetch(targetUrl) {
   for (const proxy of IMG_PROXIES) {

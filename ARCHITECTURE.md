@@ -624,23 +624,37 @@ Cross-origin `fetch()` requires CORS headers, which NYU doesn't send. We proxy t
 
 ### Fallback chain (in `index.html` only)
 
-Defined as `IMG_PROXIES` at `index.html:~4297`:
+Defined as `IMG_PROXIES` at `index.html:~6081`:
 
 ```js
 const IMG_PROXIES = [
   'https://immunoverse-proxy.amans44.deno.net/?url=',         // primary
   'https://immunoverse-proxy.amansharma-e44.workers.dev/?url=', // fallback
 ];
-const IMG_PROXY = IMG_PROXIES[0]; // kept for truthy checks elsewhere
+const IMG_PROXY = IMG_PROXIES.length > 0;  // a BOOLEAN: "is any proxy configured"
 ```
+
+⚠ `IMG_PROXY` is **not a URL**. All three of its uses are truthy
+"is any proxy configured at all" checks. It was `IMG_PROXIES[0]` until 2026-12-17, which
+read like "the proxy to use" — so reordering the list silently repointed it and invited a
+direct `fetch(IMG_PROXY + url)` that would bypass the fallback chain. `reviewers/index.html`
+carries the same boolean form. `demo/index.html` is different and unaffected: there
+`IMG_PROXY` is a genuine single-proxy URL string, not a flag.
 
 `_proxiedFetch(targetUrl)` iterates the array; first proxy to return a 2xx **that is not `text/html`** wins. A 200 alone is not trusted: when NYU bounces a proxy's egress IP it answers 200 with its "Login to InsideHealth" Drupal page (see change log 2026-12-17). `fetchSvgIfExists` additionally requires the body to contain `<svg`, and `mountInteractiveSvg` never overwrites its host on a parse failure — the plain `<img>` chain (SVG → PNG → R2) stays in place.
 
 `demo/index.html` still uses a single `IMG_PROXY = 'https://immunoverse-proxy.amansharma-e44.workers.dev/?url='`. `reviewers/index.html` now uses the same multi-proxy `IMG_PROXIES` array as root (refreshed 2026-08-06).
 
 ### Why two proxies
-- **Deno Deploy** (`immunoverse-proxy.amans44.deno.net`): runs on Deno's network, reliably reaches NYU. Primary.
-- **Cloudflare Worker** (`immunoverse-proxy.amansharma-e44.workers.dev`): runs on Cloudflare. We had a long episode where Cloudflare-to-NYU routing was misbehaving (responses were arriving from NYU Langone's atnyulmc.org Drupal CMS instead of the genome research server). It's currently working again as of 2026-05-21 — could be edge-cache rotation, network reconfig, or a transient routing fix. Kept as a fallback for resilience.
+- **Deno Deploy** (`immunoverse-proxy.amans44.deno.net`): runs on Deno's network, reliably reaches NYU. Primary. ⚠ **SUSPENDED as of 2026-12-17** — answers `503 USAGE_EXCEEDED` for every request until its usage limit is raised. It fails *fast* (~0.12 s, nowhere near the 6 s per-attempt cap), which is why it is still listed first: the wasted attempt is negligible and the order self-heals when the limit is lifted.
+- **Cloudflare Worker** (`immunoverse-proxy.amansharma-e44.workers.dev`): runs on Cloudflare. We had a long episode where Cloudflare-to-NYU routing was misbehaving (responses were arriving from NYU Langone's atnyulmc.org Drupal CMS instead of the genome research server). It recovered on 2026-05-21, but ⚠ **it is misbehaving again as of 2026-12-17**: measured **1 real figure in 8** on distinct AML SVGs, the rest being NYU login pages (`200 text/html`) or `502`s after ~12 s.
+
+⚠⚠ **Both proxies are therefore degraded right now**, so the interactive SVG upgrade and
+one-click PNG download are unreliable; the static `<img>` chain (SVG → PNG → R2) is
+unaffected and still renders every figure. **Do not "verify" the Worker by re-requesting a
+few figures** — the first request warms Cloudflare's cache and every repeat then returns
+`CF-Cache-Status: REVALIDATED` with the real figure, which looks like full health and is
+just the cached-only behaviour. Sample *distinct* figures, *once each*.
 
 ---
 
@@ -673,7 +687,7 @@ const IMG_PROXY = IMG_PROXIES[0]; // kept for truthy checks elsewhere
 | Chatbot agent | `https://immunoverse-agent-739605637035.us-central1.run.app` | Cloud Run service. Sets `window.IMMUNOVERSE_AGENT_BASE` in `index.html` (and demo/reviewers via `chatbot/chatbot.js`). |
 | NYU public share | `https://genome.med.nyu.edu/public/yarmarkovichlab/ImmunoVerse/` | Root of all NYU-hosted assets (PNG figures, SVG figures, Hub metadata, Hub sbatch scripts). |
 | NYU `/assets/` | `…/ImmunoVerse/assets/` | PNG figures — `{CODE}_{PEP}_{percentile,rank_abundance,spectrum}.png`. 21 cancer codes present. |
-| NYU `/assets_svg/` | `…/ImmunoVerse/assets_svg/{CODE}/` | Interactive SVG figures — `{PEP}_{percentile,rank_abundance}.svg` and `spectrum_{PEP}.svg`. Only `NBL/` listed at the parent directory; other cancers TBD. |
+| NYU `/assets_svg/` | `…/ImmunoVerse/assets_svg/{CODE}/` | Interactive SVG figures — `{PEP}_{percentile,rank_abundance}.svg` and `spectrum_{PEP}.svg`. ⚠ **Exactly two cancer folders exist: `AML/` and `NBL/`** (directory listed 2026-12-17; AML has been added since this row said "only NBL"). Every other cancer has **no** SVGs, so its drawer figures render from PNG and `fetchSvgIfExists` falling back silently is correct behaviour, not a symptom — and only AML/NBL peptides can exercise the SVG path at all. A 404 on e.g. `assets_svg/SKCM/…` is the expected answer, not a proxy fault. |
 | ~~NYU `/ImmunoVerse_Hub/`~~ | — | **RETIRED 2026-07-22.** The Hub moved off the NYU public share when it was locked down. Do not re-point anything at it. |
 | Hub private bucket | `gs://immunoverse-hub-private` | The Hub's own private bucket (PAP enforced, UBLA locked, versioned). 36 cohorts + `_index.json`. Served only via the auth service. |
 | Hub sync job | Cloud Run job `immunoverse-hub-sync` (`us-central1`) | Daily Dropbox → Hub-bucket sync, 06:45 UTC via Cloud Scheduler `immunoverse-hub-sync-daily`. Source in the private repo. |
@@ -705,6 +719,85 @@ const IMG_PROXY = IMG_PROXIES[0]; // kept for truthy checks elsewhere
 
 ## Change log
 
+### 2026-12-17 (later) — proxy order investigated and left alone; the "recovered" reading was a caching artefact
+
+Follow-up to the entry below, which left the Cloudflare Worker degraded as "still open".
+Asked to fix the proxy order so a dead primary proxy stops costing latency. **Measured
+first, and the measurement cancelled the change** — the code now carries the reasoning so
+nobody re-opens it from the same wrong premise. Only comments changed, plus one
+behaviour-identical rename; `IMG_PROXIES` order is unchanged.
+
+**The premise was wrong in two independent ways.**
+
+1. *A suspended Deno app is not slow.* `503 USAGE_EXCEEDED` comes back in **~0.12 s**
+   (3 samples: 0.13/0.12/0.11 s), not at the 6 s `AbortSignal.timeout` cap. The wasted
+   attempt is real but negligible, so promoting Cloudflare buys ~0.12 s, not ~6 s.
+2. *Cloudflare is not a healthy primary.* On **8 distinct AML percentile SVGs, one request
+   each: 1 real SVG, 7 failures** — 5 served NYU's login page as `200 text/html`, 2 were
+   `502 application/json` after ~12 s (which the 6 s cap aborts anyway). So the entry below
+   is still accurate and the degradation is still open.
+
+Both orders therefore cost about the same, and Deno-first preserves the original intent
+(better network for NYU) for whenever its usage limit is raised. Left as it was.
+
+⚠⚠ **How the "it has recovered" misreading happened, because it will happen again.** An
+initial probe reported the Worker healthy on 15/15 requests and concluded the degradation
+was over. That sample was **3 SVGs and 2 PNGs requested 3 times each**. The first request
+warms Cloudflare's cache, so every repeat returns `CF-Cache-Status: REVALIDATED` and the
+real figure — which is precisely the cached-only behaviour already documented below, not
+health. Two further traps in the same measurement:
+
+- a fresh `MISS` *did* return a real SVG, which looked like proof that uncached requests
+  work. The same figure (`AADFCMFILY_percentile.svg`) returned NYU's login page later the
+  same hour. One MISS is not a sample.
+- the first SVG probed was `SKCM/KTWDQVPFSV_percentile.svg`, taken from the peptide named
+  in the entry below. NYU answers 404 — correctly, see the next paragraph — which was
+  briefly read as a proxy fault.
+
+**Rule for anyone re-measuring this:** sample *distinct* figures, *once each*. A loop over
+a handful proves only that Cloudflare's cache works.
+
+**Discovered while probing, and worth having in writing:** `assets_svg/` contains exactly
+two cancer folders, **`AML/` and `NBL/`**. Every other cancer — SKCM, STAD and the rest —
+has no interactive SVG at all, so its drawer figures render straight from PNG and the
+silent fallback in `fetchSvgIfExists` is correct behaviour rather than a symptom. Only AML
+and NBL peptides can exercise the SVG path, which is also the only place
+"Failed to parse SVG" could ever have appeared.
+
+**Also still open, re-confirmed not fixed:** the R2 bucket has **no CORS policy**. A `GET`
+carrying `Origin: https://immuno-verse.com` returns no `access-control-allow-origin`, and
+the `OPTIONS` preflight returns **403**. So `_fetchImageBlob`'s mirror fallback still
+rejects in the browser and the PNG button still falls through to "open in new tab", exactly
+as the entry below predicted. Setting it is a Cloudflare dashboard change (R2 → bucket →
+Settings → CORS Policy), not code. The bytes are there: the mirror serves the PNG with
+`200 image/png` to a non-browser client.
+
+**What actually changed in `index.html`:**
+- the `IMG_PROXIES` comment now records the two measurements above, so the ordering is not
+  re-litigated from the appearance of a 6 s cost;
+- the `_proxiedFetch` no-retry comment keeps its original (still-correct) finding and adds
+  the caching trap, so a future reader does not "verify" health by re-requesting;
+- `IMG_PROXY` was `IMG_PROXIES[0]`, a URL string used only in three truthy
+  "is any proxy configured" checks. It is now `IMG_PROXIES.length > 0`, a boolean.
+  Behaviour is identical — all three call sites only test truthiness — but the old name
+  read like "the proxy to use", so reordering the list would silently repoint it and invite
+  a direct `fetch(IMG_PROXY + url)` that skips the fallback chain.
+
+**`reviewers/index.html` got the same `IMG_PROXY` boolean fix** (explicit ask, so the pin was
+lifted for this one change). Its three uses are the identical truthy checks, verified before
+editing. Verified after: all 5 inline scripts in each of `index.html` and
+`reviewers/index.html` still parse.
+
+⚠ **`reviewers/` still carries the OLD `_proxiedFetch`** — a bare
+`if (r.ok) return r` with no `text/html` guard and no per-attempt timeout, i.e. exactly the
+code whose trust in a 200 produced the bug in the entry below. With both proxies degraded,
+a reviewer clicking PNG can still be handed NYU's login page saved as a `.png`. **Deliberately
+not fixed here**, because porting the figure-rendering fix is a behaviour change to a
+reviewer-facing page rather than the naming fix that was asked for. Flagged for a decision.
+
+**Not touched:** `demo/`, per its standing pin — it still uses a single-proxy
+`IMG_PROXY = '…workers.dev/?url='` string (a real URL there, not a boolean).
+
 ### 2026-12-17 — "Failed to parse SVG" blanked the percentile + spectrum figures
 
 **Symptom:** in the peptide drawer, *Peptide intensity percentile* and *MS/MS spectrum*
@@ -730,6 +823,17 @@ logs and returns null on parse failure without touching the host. Net effect whe
 proxies are down: the static figure stays, only the interactive upgrade is skipped.
 The PNG download button had the same flaw (it saved the login page as `.png`); it now
 falls through to "open in new tab".
+
+**Follow-up same day — PNG download without a proxy:** `_fetchImageBlob` now falls back
+to fetching the PNG directly from the R2 mirror (`_ivMirrorUrl`) when every proxy fails.
+This only succeeds once the R2 bucket has a CORS policy allowing `GET` from the portal
+origin (set in the Cloudflare dashboard: R2 → bucket → Settings → CORS Policy); until
+then the fetch rejects and the button still opens the figure in a new tab. Covers the
+public `assets/` PNGs only (in-house figures and SVGs are not mirrored).
+`_proxiedFetch` also caps each proxy attempt at 6 s. Observed the same day: the
+Cloudflare Worker is not fully dead — it returns the real figure when Cloudflare has it
+cached (`CF-Cache-Status: REVALIDATED/STALE`) and NYU's login page for uncached requests
+(`DYNAMIC`), so results look random per figure. A retry was tried and did not help.
 
 **Still open (not code):** the Deno proxy is suspended and the Cloudflare Worker gets
 the login page, so the interactive SVG view and one-click PNG download stay degraded

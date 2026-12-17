@@ -6061,21 +6061,53 @@ async function navigateSearchResult(action, data) {
 // ============ EXPORT / DOWNLOAD HELPERS ============
 // CORS proxies (tried in order) for the byte-level download flow. Each
 // re-hosts NYU figures with proper CORS headers so the "PNG" button can
-// trigger a real one-click blob download. _proxiedFetch tries Deno first
-// (most reliable network for NYU), falls back to Cloudflare if Deno is
-// down or rate-limits, returns null if both fail (download then falls
-// through to "open in new tab"). SVG figures still render via <img>
-// directly — these proxies are only used by _fetchImageBlob.
+// trigger a real one-click blob download, and so fetchSvgIfExists can read
+// an SVG as text for the interactive viewer. Returns null if every proxy
+// fails (download then falls through to "open in new tab"). The static
+// <img> render path does NOT use these — it hits NYU directly.
+//
+// ⚠ ORDER WAS INVESTIGATED ON 2026-12-17 AND DELIBERATELY LEFT ALONE. Deno
+// stays first. The case for promoting Cloudflare was that Deno is suspended
+// (503 USAGE_EXCEEDED) and so wastes an attempt on every figure — but it is
+// not worth what it looks like:
+//   • a suspended Deno app answers 503 in ~0.12 s, nowhere near the 6 s cap,
+//     so the wasted attempt is negligible rather than the 6 s it appears to be;
+//   • Cloudflare is NOT a healthy primary — measured 1 real figure in 8 on
+//     distinct AML SVGs, the other 7 being NYU login pages (200 text/html) or
+//     502s after ~12 s, which the 6 s cap aborts anyway;
+//   • so both orders cost about the same, and Deno-first keeps the original
+//     intent (better network for NYU) for whenever its limit is raised.
+// Revisit only with a fresh measurement, not from this comment.
 const IMG_PROXIES = [
   'https://immunoverse-proxy.amans44.deno.net/?url=',
   'https://immunoverse-proxy.amansharma-e44.workers.dev/?url=',
 ];
-const IMG_PROXY = IMG_PROXIES[0]; // kept for the truthy checks below
+// ⚠ A BOOLEAN, not a URL. Every use is a truthy "is any proxy configured at
+// all" check, and it must stay that way: when this was `IMG_PROXIES[0]` it
+// looked like "the proxy to use", so reordering the list silently repointed
+// it and invited a caller to fetch with it directly, bypassing the fallback.
+const IMG_PROXY = IMG_PROXIES.length > 0;
 
 async function _proxiedFetch(targetUrl) {
+  // One attempt per proxy, no retry.
+  //
+  // Retrying was tried on 2026-12-17 and did not help: the Cloudflare Worker
+  // only returns real figures Cloudflare already has cached, and serves NYU's
+  // login page for uncached ones.
+  //
+  // ⚠ RE-MEASURED LATER THE SAME DAY AND STILL TRUE — 1 real figure in 8 on
+  // distinct AML SVGs. ⚠ AND A WARNING ABOUT HOW TO MEASURE IT: re-requesting
+  // a handful of figures looks like full health, because the first request
+  // warms Cloudflare's cache and every repeat then returns REVALIDATED. One
+  // figure even served a real SVG on a cache MISS and NYU's login page later.
+  // So sample DISTINCT figures, once each; a loop over the same few proves
+  // only that caching works.
   for (const proxy of IMG_PROXIES) {
     try {
-      const r = await fetch(proxy + encodeURIComponent(targetUrl));
+      // Bad proxy responses can hang for many seconds; cap each attempt so a
+      // download never sits on "Fetching figure…" for long.
+      const opts = (window.AbortSignal && AbortSignal.timeout) ? { signal: AbortSignal.timeout(6000) } : {};
+      const r = await fetch(proxy + encodeURIComponent(targetUrl), opts);
       if (!r.ok) continue;
       // A 200 is not proof we got the figure: when NYU bounces a proxy's
       // egress IP it answers 200 with its "Login to InsideHealth" HTML page.
@@ -6144,9 +6176,25 @@ function downloadJson(obj, filename) {
 async function _fetchImageBlob(nyuUrl) {
   if (!IMG_PROXY) return null;
   const r = await _proxiedFetch(nyuUrl);
-  if (!r) return null;
-  try { return await r.blob(); }
-  catch (e) { console.warn('image proxy blob read failed', e); return null; }
+  if (r) {
+    try { return await r.blob(); }
+    catch (e) { console.warn('image proxy blob read failed', e); }
+  }
+  // Proxies down -> read the same PNG straight from the R2 mirror. No proxy
+  // involved, so no quota to exhaust. Needs the bucket's CORS policy to allow
+  // GET from the portal origin; without it this fetch rejects and we return
+  // null exactly as before.
+  const mirror = (typeof window._ivMirrorUrl === 'function') ? window._ivMirrorUrl(nyuUrl) : '';
+  if (mirror) {
+    try {
+      const m = await fetch(mirror, { mode: 'cors' });
+      if (m.ok) {
+        const b = await m.blob();
+        if ((b.type || '').indexOf('image/') === 0) return b;
+      }
+    } catch (e) { console.warn('mirror fetch failed (bucket CORS?):', mirror, e); }
+  }
+  return null;
 }
 
 async function downloadImage(nyuUrl, filename) {
