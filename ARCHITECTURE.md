@@ -650,9 +650,14 @@ carries the same boolean form. `demo/index.html` is different and unaffected: th
 | multi-proxy `IMG_PROXIES` array | ✅ | ✅ (2026-08-06) | ❌ single URL |
 | `IMG_PROXY` is a boolean | ✅ | ✅ (2026-12-17) | ❌ n/a — a real URL there |
 | 6 s per-attempt cap + `text/html` guard in `_proxiedFetch` | ✅ | ✅ (2026-12-17) | ❌ |
-| `<svg`-in-body check in `fetchSvgIfExists` | ✅ | ❌ | ❌ |
+| `<svg`-in-body check in `fetchSvgIfExists` | ✅ | ✅ (2026-12-18) | ❌ |
+| `absent` vs `unavailable` — never cache an outage as a 404 | ✅ (2026-12-18) | ✅ (2026-12-18) | ❌ |
 | non-destructive `mountInteractiveSvg` on parse failure | ✅ | ❌ (~line 7615 still overwrites its host) | ❌ |
 | R2-mirror fallback in `_fetchImageBlob` | ✅ | ❌ | ❌ |
+
+`reviewers/` is a **frozen, independent** page: `sync_reviewers.py` keeps
+`COPY_INDEX = False` and never overwrites it, so a guard added to `index.html`
+reaches it only when someone ports it by hand. That is why the rows above drift.
 
 `demo/index.html` still uses a single `IMG_PROXY = 'https://immunoverse-proxy.amansharma-e44.workers.dev/?url='` and has none of the 2026-12-17 hardening, per its pin.
 
@@ -833,6 +838,14 @@ Verified in-page against a stubbed `fetch`: all proxies failing → no negative 
 real 404 → negative cache; login page → no negative cache; success → SVG + positive
 cache. The same case run against `HEAD` wrote `{"exists":false}` — the regression the
 guard now prevents.
+
+**1b. `reviewers/index.html` — same two guards ported (same day).** It carried the
+old behaviour *and* was missing the `<svg`-in-body check that `index.html` has, which
+matters more there: its `mountInteractiveSvg` failure path still overwrites its host
+with an error box (~line 7615), so a non-SVG body destroyed the figure rather than
+falling back to the PNG. Both guards now present; verified in-page across five
+outcomes (outage, 404, login page, non-SVG body, success). `sync_reviewers.py` keeps
+`COPY_INDEX = False`, so this page is never regenerated — guards reach it only by hand.
 
 **2. The Ensembl transcript cache (`integrate_data.py`).** A failed REST batch did
 `cache.setdefault(enst, None)` "so we don't re-try every run", so **one transient

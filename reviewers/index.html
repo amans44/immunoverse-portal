@@ -6076,8 +6076,19 @@ const IMG_PROXIES = [
 // and invited a direct `fetch(IMG_PROXY + url)` that skips the fallback chain.
 const IMG_PROXY = IMG_PROXIES.length > 0;
 
-async function _proxiedFetch(targetUrl) {
-  // Ported from index.html on 2026-12-17. One attempt per proxy, no retry.
+async function _proxiedFetch(targetUrl, outcome) {
+  // Ported from index.html on 2026-12-17; the absent/unavailable split ported
+  // 2026-12-18. One attempt per proxy, no retry.
+  //
+  // Returns a Response, or null. Pass an `outcome` object to learn WHY:
+  //   outcome.reason === 'absent'      a proxy reached NYU and NYU said 404 —
+  //                                    the figure genuinely is not there.
+  //   outcome.reason === 'unavailable' nothing could deliver it (dead proxy,
+  //                                    timeout, or NYU's login page). Says
+  //                                    NOTHING about whether the figure exists.
+  // Only 'absent' may be cached. Caching 'unavailable' keeps a figure hidden
+  // for a further SVG_EXISTS_TTL after the outage ends.
+  let sawNotFound = false;   // a proxy got through and NYU said 404
   for (const proxy of IMG_PROXIES) {
     try {
       // Bad proxy responses can hang for many seconds; cap each attempt so a
@@ -6085,6 +6096,7 @@ async function _proxiedFetch(targetUrl) {
       // Cloudflare Worker 502s after ~12 s.)
       const opts = (window.AbortSignal && AbortSignal.timeout) ? { signal: AbortSignal.timeout(6000) } : {};
       const r = await fetch(proxy + encodeURIComponent(targetUrl), opts);
+      if (r.status === 404) { sawNotFound = true; continue; }
       if (!r.ok) continue;
       // ⚠ A 200 IS NOT PROOF WE GOT THE FIGURE. When NYU bounces a proxy's
       // egress IP it answers 200 with its "Login to InsideHealth" Drupal page.
@@ -6103,6 +6115,8 @@ async function _proxiedFetch(targetUrl) {
       console.warn('proxy fetch failed:', proxy, e);
     }
   }
+  // Only call it absent when something actually told us so.
+  if (outcome) outcome.reason = sawNotFound ? 'absent' : 'unavailable';
   return null;
 }
 
@@ -6423,13 +6437,32 @@ async function fetchSvgIfExists(svgUrl) {
 
   const p = (async () => {
     try {
-      const r = await _proxiedFetch(svgUrl);
+      const outcome = {};
+      const r = await _proxiedFetch(svgUrl, outcome);
       if (!r) {
-        try { localStorage.setItem(SVG_EXISTS_KEY(svgUrl), JSON.stringify({t: Date.now(), exists: false})); } catch (e) {}
+        // Record "does not exist" ONLY when a proxy actually reached NYU and
+        // got a 404. A dead proxy, a timeout or NYU's login page means we
+        // could not retrieve it, which says nothing about whether it exists —
+        // and caching that hid the figure for a further SVG_EXISTS_TTL after
+        // the proxies recovered. Do not collapse these two cases.
+        if (outcome.reason === 'absent') {
+          try { localStorage.setItem(SVG_EXISTS_KEY(svgUrl), JSON.stringify({t: Date.now(), exists: false})); } catch (e) {}
+        } else {
+          console.warn('SVG unavailable (not absent); will re-probe next time:', svgUrl);
+        }
+        return null;
+      }
+      const text = await r.text();
+      // Belt and braces, as in index.html: only hand back something that is
+      // actually an SVG. Without this, a non-HTML junk body reaches
+      // mountInteractiveSvg(), whose failure path still overwrites its host
+      // with an error box (~line 7615) and destroys the figure.
+      if (!/<svg[\s>]/i.test(text.slice(0, 2000))) {
+        console.warn('SVG fetch returned non-SVG content', svgUrl);
         return null;
       }
       try { localStorage.setItem(SVG_EXISTS_KEY(svgUrl), JSON.stringify({t: Date.now(), exists: true})); } catch (e) {}
-      return await r.text();
+      return text;
     } catch (e) {
       console.warn('SVG fetch failed', svgUrl, e);
       return null;
