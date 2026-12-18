@@ -660,12 +660,42 @@ carries the same boolean form. `demo/index.html` is different and unaffected: th
 - **Deno Deploy** (`immunoverse-proxy.amans44.deno.net`): runs on Deno's network, reliably reaches NYU. Primary. ⚠ **SUSPENDED as of 2026-12-17** — answers `503 USAGE_EXCEEDED` for every request until its usage limit is raised. It fails *fast* (~0.12 s, nowhere near the 6 s per-attempt cap), which is why it is still listed first: the wasted attempt is negligible and the order self-heals when the limit is lifted.
 - **Cloudflare Worker** (`immunoverse-proxy.amansharma-e44.workers.dev`): runs on Cloudflare. We had a long episode where Cloudflare-to-NYU routing was misbehaving (responses were arriving from NYU Langone's atnyulmc.org Drupal CMS instead of the genome research server). It recovered on 2026-05-21, but ⚠ **it is misbehaving again as of 2026-12-17**: measured **1 real figure in 8** on distinct AML SVGs, the rest being NYU login pages (`200 text/html`) or `502`s after ~12 s.
 
-⚠⚠ **Both proxies are therefore degraded right now**, so the interactive SVG upgrade and
-one-click PNG download are unreliable; the static `<img>` chain (SVG → PNG → R2) is
-unaffected and still renders every figure. **Do not "verify" the Worker by re-requesting a
+⚠⚠ **Status 2026-12-18 (re-measured):** Deno is **still suspended** (`503 USAGE_EXCEEDED`,
+confirmed again today). The **Cloudflare Worker was healthy** on this measurement —
+`200 image/svg+xml` with `Access-Control-Allow-Origin: *`, 105,297 bytes, on a
+`CF-Cache-Status: MISS`, and 4/4 *distinct* AML peptides loaded through it from the live
+page. NYU itself is fine (`curl` gets `200 image/svg+xml` directly). So the Worker is
+**intermittent, not down** — treat any single reading, good or bad, as a snapshot. The
+one-in-eight figure from 2026-12-17 and the healthy result today are the same system
+seen at two moments. The static `<img>` chain (SVG → PNG → R2) is unaffected throughout
+and still renders every figure. **Do not "verify" the Worker by re-requesting a
 few figures** — the first request warms Cloudflare's cache and every repeat then returns
 `CF-Cache-Status: REVALIDATED` with the real figure, which looks like full health and is
 just the cached-only behaviour. Sample *distinct* figures, *once each*.
+
+#### ⚠ Never cache a retrieval failure as "the figure does not exist" (read before touching `_proxiedFetch` / `fetchSvgIfExists`)
+
+`_proxiedFetch(targetUrl, outcome)` returns a `Response` or `null`, and sets
+`outcome.reason` when it fails:
+
+| `outcome.reason` | means | may it be cached? |
+|---|---|---|
+| `'absent'` | a proxy reached NYU and NYU answered **404** | **yes** |
+| `'unavailable'` | proxy dead / timed out / returned NYU's login page | **never** |
+
+`fetchSvgIfExists()` writes its `svgexist:` `localStorage` entry **only** for
+`'absent'`. This matters more than it looks: `SVG_EXISTS_TTL` is one hour, so caching
+an `'unavailable'` keeps the figure hidden for an hour *after* the proxies recover.
+That is the whole explanation for figures that "break again" long after an outage
+ends — the second hour of hiding is self-inflicted, not NYU.
+
+The two cases are genuinely indistinguishable downstream, so the distinction has to be
+carried at the point of failure. Do not "simplify" this back into a bare `null` check.
+The same defect existed independently in `integrate_data.py`'s Ensembl cache and was
+fixed the same day; it is an easy one to reintroduce.
+
+Keep the return value falsy on failure — `_fetchImageBlob()` tests `if (r)` and would
+treat a reason string as success.
 
 #### ⚠ A browser sees these failures differently from `curl`. Debug accordingly.
 
@@ -765,6 +795,77 @@ a `.png`.
 ---
 
 ## Change log
+
+### 2026-12-18 — "could not be retrieved" was being stored as "does not exist", in two places
+
+Two unrelated-looking bugs, one defect: a **retrieval failure recorded as an
+authoritative absence**, then cached so the failure outlived the outage.
+
+**1. The SVG figures that "keep disappearing again" (`index.html`).**
+`fetchSvgIfExists()` wrote `{exists: false}` into `localStorage` whenever
+`_proxiedFetch()` returned `null` — but `null` meant *both* "NYU said 404" and
+"no proxy could deliver it". With `SVG_EXISTS_TTL` at one hour, a few seconds of
+proxy trouble hid that figure **for a further hour after the proxies recovered**,
+which is exactly why the SVGs appeared to break, come back, and break again.
+
+Measured on the live site, 2026-12-18:
+
+| hop | result |
+|---|---|
+| NYU direct (`curl`) | **200 `image/svg+xml`, 105,297 bytes — healthy** |
+| NYU direct (browser `fetch`) | blocked by CORS — this is *why* a proxy exists |
+| Deno proxy | **503 `USAGE_EXCEEDED`, application suspended** |
+| Cloudflare Worker | **200 `image/svg+xml` + `ACAO: *` — working** |
+
+So the figures were *available the whole time*. The first browser probe got a
+**cached** `text/html` login page from the Worker; a fresh request (`CF-Cache-Status:
+MISS`) returned the real SVG, and all four test peptides then loaded. The outage is
+**intermittent** — NYU intermittently bounces the Worker's egress IP with its
+"Login to InsideHealth" page, Cloudflare caches that, and the client then froze the
+result into its own negative cache for an hour on top.
+
+`_proxiedFetch(targetUrl, outcome)` now reports *why* it failed —
+`outcome.reason === 'absent'` only when a proxy actually reached NYU and got a 404,
+otherwise `'unavailable'`. Only `'absent'` may be cached. The return value is
+unchanged (`Response` or `null`), so `_fetchImageBlob()` is unaffected.
+
+Verified in-page against a stubbed `fetch`: all proxies failing → no negative cache;
+real 404 → negative cache; login page → no negative cache; success → SVG + positive
+cache. The same case run against `HEAD` wrote `{"exists":false}` — the regression the
+guard now prevents.
+
+**2. The Ensembl transcript cache (`integrate_data.py`).** A failed REST batch did
+`cache.setdefault(enst, None)` "so we don't re-try every run", so **one transient
+Ensembl outage permanently blanked the gene** for every transcript in that batch —
+the resolver only looks up ids that are *absent* (`if m not in cache`), so it never
+asked again. Now: three attempts with backoff; a failed request caches **nothing**
+and says so in the build log; only Ensembl answering "no such id" is cached as
+`None`. New entries also store `version` and `assembly` so a later audit can tell an
+annotation-version difference from a wrong entry. Covered by
+`_test_transcript_cache.py` (offline, 3 cases); the outage case fails against the
+previous code.
+
+**The 78 nulls already in the cache are NOT symptoms of this** — all 78 were
+re-checked and are genuinely unknown to Ensembl 116. An earlier note here claiming
+they were outage casualties was wrong.
+
+**Audit of the cache against Ensembl 116** (`_audit_transcript_cache.py`, read-only):
+4,043 entries, 3,758 agreeing. Of the 203 coordinate disagreements, **177 are provably
+annotation lag** — the source data pins transcript version *N*, Ensembl has moved to
+*N+1* — and **0 differ at the same version**, so nothing is provably wrong; 26 carry no
+version in the source and could not be classified. 4 entries hold symbols Ensembl has
+since renamed (MFSD14B→SLC71A2, KRBOX4→KRABD4, SLC35C2→SLC35H1, and one blank→IGF2BP3P1).
+**Refreshing these would make the portal disagree with its own source strings** — the
+coordinates are correct *for the annotation the dataset pins*. Left alone deliberately.
+These only set the `r=` window of the Ensembl Gene link, which also passes `g=ENSG`
+and `t=ENST`, so links land on the right gene either way.
+
+**Note for whoever ships the next data rebuild:** commit `e0732ba` (the organism fix)
+also carried 522 `transcriptMeta` changes — 514 changed, 8 added, across 18
+`*_detail.js` — from a cache refreshed 2026-12-15, *before* that work. The organism fix
+itself was clean: 0 peptides added or removed, 0 HLA-slot changes, 0 immunogenicity-slot
+changes, and exactly 1,347 `pathogen` changes. Don't let a cache refresh ride inside an
+unrelated commit again; it is very hard to see.
 
 ### 2026-12-17 (pathogens) — `NIACI` was served as the wrong genus; organism naming now reads from the data, not a hand-typed table
 

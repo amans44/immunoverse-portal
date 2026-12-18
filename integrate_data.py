@@ -140,8 +140,20 @@ def resolve_transcript_genes(extracted_dir):
 
     This rescues nuORF, splicing, and ERV rows where the raw tables only
     carry a transcript ID (e.g. "ENST00000254051.10_1_17:..._|nuORF" ->
-    resolves to TNS4). Failures are tolerated — we just return an empty
-    mapping and let the UI fall back to "unknown gene"."""
+    resolves to TNS4). Failures are tolerated — the UI falls back to
+    "unknown gene".
+
+    Two outcomes that look alike in the data are kept apart on purpose:
+      * Ensembl answered and has no record for the id -> cached as None.
+        Authoritative, so we stop asking.
+      * The request failed -> NOT cached, so the next run retries, and the
+        build log says so. Never collapse these two; a cached failure is
+        indistinguishable from "this transcript does not exist".
+
+    Note the cache is otherwise append-only: an entry already present is never
+    re-validated, so coordinates age with the annotation the dataset pins
+    rather than tracking the current Ensembl release. See ARCHITECTURE.md
+    "Transcript-gene cache" before changing that."""
     import json as _json
     cache = {}
     if TRANSCRIPT_CACHE_FILE.exists():
@@ -169,6 +181,9 @@ def resolve_transcript_genes(extracted_dir):
     print(f'  Transcript-gene cache: resolving {len(wanted)} new ENSTs from Ensembl REST...')
     ids = list(wanted)
     batch_size = 1000
+    failed_batches = 0   # request never succeeded -> ids deliberately left uncached
+    failed_ids = 0
+    unknown_ids = 0      # Ensembl answered "no such id" -> cached as None on purpose
     for start in range(0, len(ids), batch_size):
         chunk = ids[start:start + batch_size]
         payload = _json.dumps({'ids': chunk}).encode('utf-8')
@@ -178,37 +193,76 @@ def resolve_transcript_genes(extracted_dir):
             headers={'Content-Type': 'application/json', 'Accept': 'application/json'},
             method='POST',
         )
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                data = _json.loads(resp.read().decode('utf-8'))
-            for enst, info in data.items():
-                if not info:
-                    cache[enst] = None
-                    continue
-                cache[enst] = {
-                    'gene_symbol': (info.get('display_name') or '').split('-')[0],  # TNS4-201 -> TNS4
-                    'ensg': info.get('Parent') or '',
-                    'biotype': info.get('biotype') or '',
-                    # GRCh38 coordinates — needed to build the robust
-                    # useast.ensembl.org Gene/Summary URL with r= param.
-                    'chrom': info.get('seq_region_name') or '',
-                    'start': info.get('start') or 0,
-                    'end': info.get('end') or 0,
-                    'strand': info.get('strand') or 0,
-                    'display_name': info.get('display_name') or '',
-                }
-        except Exception as e:
-            print(f'  [warn] Ensembl REST batch {start}-{start+len(chunk)} failed: {e}')
-            # Mark batch so we don't re-try every run.
-            for enst in chunk:
-                cache.setdefault(enst, None)
+        # Retry a blip before giving up: a transient 5xx/timeout must never be
+        # mistaken for an answer about these transcripts.
+        data = None
+        last_err = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    data = _json.loads(resp.read().decode('utf-8'))
+                break
+            except Exception as e:
+                last_err = e
+                if attempt < 2:
+                    time.sleep(5 * (attempt + 1))
+        if data is None:
+            # A failed REQUEST is not evidence about these transcripts, so do
+            # NOT write None for them: leaving them absent means the next run
+            # retries them. The previous code cached the whole batch as None
+            # "so we don't re-try every run", which turned a single Ensembl
+            # outage into a permanently blank gene for every transcript in the
+            # batch, with nothing in the output to show why. Do not reintroduce.
+            failed_batches += 1
+            failed_ids += len(chunk)
+            print(f'  [warn] Ensembl REST batch {start}-{start+len(chunk)} failed '
+                  f'after 3 attempts: {last_err}')
+            print(f'  [warn]   -> {len(chunk)} transcript(s) left UNRESOLVED (not cached); '
+                  f'the next run will retry them.')
+            continue
+        for enst, info in data.items():
+            if not info:
+                # Ensembl answered and has no record for this id in the current
+                # release (retired//unknown). That answer is authoritative, so
+                # caching None is correct here and saves a pointless re-ask.
+                unknown_ids += 1
+                cache[enst] = None
+                continue
+            cache[enst] = {
+                'gene_symbol': (info.get('display_name') or '').split('-')[0],  # TNS4-201 -> TNS4
+                'ensg': info.get('Parent') or '',
+                'biotype': info.get('biotype') or '',
+                # GRCh38 coordinates — needed to build the robust
+                # useast.ensembl.org Gene/Summary URL with r= param.
+                'chrom': info.get('seq_region_name') or '',
+                'start': info.get('start') or 0,
+                'end': info.get('end') or 0,
+                'strand': info.get('strand') or 0,
+                'display_name': info.get('display_name') or '',
+                # Provenance, so a later audit can tell an annotation-version
+                # difference from a genuinely wrong entry without having to
+                # re-derive versions from the source strings. Entries written
+                # before 2026-12-18 have neither field.
+                'version': info.get('version') or 0,
+                'assembly': info.get('assembly_name') or '',
+            }
     try:
         TRANSCRIPT_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
         TRANSCRIPT_CACHE_FILE.write_text(_json.dumps(cache))
     except Exception as e:
         print(f'  [warn] Could not persist transcript cache: {e}')
     resolved = sum(1 for v in cache.values() if v and v.get('gene_symbol'))
-    print(f'  Transcript-gene cache: {resolved}/{len(cache)} resolved total')
+    nulls = sum(1 for v in cache.values() if not v)
+    print(f'  Transcript-gene cache: {resolved}/{len(cache)} resolved total '
+          f'({nulls} known to Ensembl as absent)')
+    if unknown_ids:
+        print(f'  Transcript-gene cache: {unknown_ids} id(s) this run have no record '
+              f'in the current Ensembl release (cached as absent).')
+    if failed_batches:
+        print(f'  [warn] Transcript-gene cache: {failed_batches} batch(es) / {failed_ids} id(s) '
+              f'could not be reached this run and were left uncached on purpose.')
+        print(f'  [warn]   Those rows fall back to "unknown gene" until a later run '
+              f'resolves them. This is a retrieval failure, not an absence of annotation.')
     return cache
 
 

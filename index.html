@@ -6088,7 +6088,18 @@ const IMG_PROXIES = [
 // it and invited a caller to fetch with it directly, bypassing the fallback.
 const IMG_PROXY = IMG_PROXIES.length > 0;
 
-async function _proxiedFetch(targetUrl) {
+async function _proxiedFetch(targetUrl, outcome) {
+  // Returns a Response, or null. Pass an `outcome` object to learn WHY it
+  // failed — the two reasons must never be collapsed:
+  //   outcome.reason === 'absent'      a proxy reached NYU and NYU said 404.
+  //                                    The figure genuinely does not exist.
+  //   outcome.reason === 'unavailable' nothing could deliver it (proxy dead,
+  //                                    timed out, or answered with NYU's login
+  //                                    page). Says NOTHING about the figure.
+  // Callers may cache 'absent'. Caching 'unavailable' turns a passing outage
+  // into a figure that stays missing after the outage ends — see the
+  // negative-cache guard in fetchSvgIfExists().
+  //
   // One attempt per proxy, no retry.
   //
   // Retrying was tried on 2026-12-17 and did not help: the Cloudflare Worker
@@ -6102,12 +6113,14 @@ async function _proxiedFetch(targetUrl) {
   // figure even served a real SVG on a cache MISS and NYU's login page later.
   // So sample DISTINCT figures, once each; a loop over the same few proves
   // only that caching works.
+  let sawNotFound = false;   // a proxy got through and NYU said 404
   for (const proxy of IMG_PROXIES) {
     try {
       // Bad proxy responses can hang for many seconds; cap each attempt so a
       // download never sits on "Fetching figure…" for long.
       const opts = (window.AbortSignal && AbortSignal.timeout) ? { signal: AbortSignal.timeout(6000) } : {};
       const r = await fetch(proxy + encodeURIComponent(targetUrl), opts);
+      if (r.status === 404) { sawNotFound = true; continue; }
       if (!r.ok) continue;
       // A 200 is not proof we got the figure: when NYU bounces a proxy's
       // egress IP it answers 200 with its "Login to InsideHealth" HTML page.
@@ -6122,6 +6135,8 @@ async function _proxiedFetch(targetUrl) {
       console.warn('proxy fetch failed:', proxy, e);
     }
   }
+  // Only call it absent when something actually told us so.
+  if (outcome) outcome.reason = sawNotFound ? 'absent' : 'unavailable';
   return null;
 }
 
@@ -6458,9 +6473,21 @@ async function fetchSvgIfExists(svgUrl) {
 
   const p = (async () => {
     try {
-      const r = await _proxiedFetch(svgUrl);
+      const outcome = {};
+      const r = await _proxiedFetch(svgUrl, outcome);
       if (!r) {
-        try { localStorage.setItem(SVG_EXISTS_KEY(svgUrl), JSON.stringify({t: Date.now(), exists: false})); } catch (e) {}
+        // Remember "this figure does not exist" ONLY when a proxy actually
+        // reached NYU and got a 404. A dead proxy, a timeout, or NYU's login
+        // page means we could not retrieve it — which tells us nothing about
+        // whether it exists. Recording that as exists:false used to hide the
+        // figure for a further hour (SVG_EXISTS_TTL) after the proxies came
+        // back, which is why the SVGs kept "disappearing again" long after
+        // the outage passed. Do not collapse these two cases.
+        if (outcome.reason === 'absent') {
+          try { localStorage.setItem(SVG_EXISTS_KEY(svgUrl), JSON.stringify({t: Date.now(), exists: false})); } catch (e) {}
+        } else {
+          console.warn('SVG unavailable (not absent); will re-probe next time:', svgUrl);
+        }
         return null;
       }
       const text = await r.text();
