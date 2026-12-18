@@ -6474,7 +6474,24 @@ async function fetchSvgIfExists(svgUrl) {
   const p = (async () => {
     try {
       const outcome = {};
-      const r = await _proxiedFetch(svgUrl, outcome);
+      let r = await _proxiedFetch(svgUrl, outcome);
+      if (!r && outcome.reason !== 'absent') {
+        // Last resort: the R2 mirror, read directly with no proxy in the way.
+        // Only for the kinds actually mirrored (see _ivMirrorSvgUrl), and only
+        // when the figure was 'unavailable' — if NYU told us it is a 404 there
+        // is nothing to find on a byte-identical mirror either.
+        const mirror = (typeof window._ivMirrorSvgUrl === 'function')
+          ? window._ivMirrorSvgUrl(svgUrl) : '';
+        if (mirror) {
+          try {
+            const m = await fetch(mirror, { mode: 'cors' });
+            if (m.ok) { r = m; }
+          } catch (e) {
+            // Expected until the bucket CORS policy is applied.
+            console.warn('SVG mirror unreachable (CORS policy not applied?):', mirror);
+          }
+        }
+      }
       if (!r) {
         // Remember "this figure does not exist" ONLY when a proxy actually
         // reached NYU and got a 404. A dead proxy, a timeout, or NYU's login
@@ -8151,11 +8168,37 @@ window._ivMirrorUrl = function (nyuUrl) {
   if (!IV_ASSET_MIRROR || !nyuUrl) return '';
   // NB: must match on the prefix PLUS its trailing slash. Without it,
   // '.../ImmunoVerse/assets_svg/...' also matches (because 'assets' is a
-  // prefix of 'assets_svg') and SVGs — which are NOT mirrored — would be
-  // rewritten to dead mirror URLs.
+  // prefix of 'assets_svg') and would be rewritten by the PNG rule. The SVG
+  // tree has its own mapping below, because only PART of it is mirrored.
   return nyuUrl.indexOf(IV_NYU_ASSETS + '/') === 0
     ? IV_ASSET_MIRROR + nyuUrl.slice(IV_NYU_ASSETS.length)
     : '';                     // not a mirrored public NYU asset -> left alone
+};
+
+// ---- R2 mirror of the NYU /assets_svg/ figures (added 2026-12-18) --------
+// Also STRICTLY SECONDARY: only ever used after the proxy chain has already
+// failed to deliver the SVG from NYU.
+//
+// ⚠ ONLY PART OF THE SVG TREE IS MIRRORED. `percentile` and `spectrum` are
+// (14,582 files, 1.22 GB); `rank_abundance` is NOT (4,240 files but 5.53 GB of
+// the 6.75 GB tree). So this mapping carries an ALLOWLIST rather than a bare
+// prefix swap — rewriting a rank_abundance URL would point the page at an
+// object that does not exist and turn a working NYU retry into a 404.
+// Keep this in step with KINDS in scripts/resync_r2_mirror.sh.
+//
+// ⚠ Needs a CORS policy on the bucket. PNGs arrive through <img>, which needs
+// no CORS; SVGs are inlined with fetch(), which does. Until the policy in
+// scripts/r2_cors.json is applied, this fallback simply rejects and we behave
+// exactly as before — no worse, just not yet better.
+const IV_NYU_ASSETS_SVG = 'https://genome.med.nyu.edu/public/yarmarkovichlab/ImmunoVerse/assets_svg';
+const IV_SVG_MIRROR     = 'https://pub-1401efdd186340ed829e8c3c2e07533e.r2.dev/assets_svg';
+const IV_SVG_MIRRORED   = /(_percentile\.svg|spectrum)/i;   // mirrored kinds only
+
+window._ivMirrorSvgUrl = function (nyuUrl) {
+  if (!IV_SVG_MIRROR || !nyuUrl) return '';
+  if (nyuUrl.indexOf(IV_NYU_ASSETS_SVG + '/') !== 0) return '';
+  if (!IV_SVG_MIRRORED.test(nyuUrl.slice(nyuUrl.lastIndexOf('/') + 1))) return '';
+  return IV_SVG_MIRROR + nyuUrl.slice(IV_NYU_ASSETS_SVG.length);
 };
 
 // Render chain, in order. Each step only runs because the previous one failed:

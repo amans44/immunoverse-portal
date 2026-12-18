@@ -342,7 +342,28 @@ On 2026-08-31 `genome.med.nyu.edu` went down and the portal rendered **no figure
 - **Chain (each step runs only because the previous failed):**
   1. SVG @ NYU  2. PNG @ NYU  3. **PNG @ R2 (secondary)**  4. `.no-plot` / "spectrum not available"
 - **Implementation:** `IV_NYU_ASSETS` + `IV_ASSET_MIRROR` consts and `window._ivMirrorUrl()` in `index.html`, used by `_figFallbackToPng`, `_spectrumFallbackToPng` and the new `_rankFallback` (rank-abundance is PNG-first, so it gets a single secondary hop). Setting `IV_ASSET_MIRROR = ''` disables the secondary source entirely.
-- **What is deliberately NOT mirrored:** `assets_svg/` (SVGs), and the six bulk research directories (`database/` 256.8 GB, `molecular_catalogue/` 291.0 GB, `raw_MS_result/` 200.1 GB, `normal/` 14.0 GB, `search_space_nt/` 8.1 GB, `search_space_tesorai/` 1.6 GB — ~785 GB total). The portal makes **zero** requests to those six, so mirroring them would not have prevented the outage.
+- **SVG mirror (added 2026-12-18, prepared — see the status line below).** `assets_svg/` is nested one level per cohort (`AML/`, `NBL/`) and only **part** of it is mirrored, under key prefix `assets_svg/`:
+
+  | kind | files | size | mirrored |
+  |---|---:|---:|---|
+  | `percentile` | 4,240 | 0.36 GB | ✅ |
+  | `spectrum` | 10,342 | 0.86 GB | ✅ |
+  | `rank_abundance` | 4,240 | **5.53 GB** | ❌ |
+  | **total tree** | 18,822 | 6.75 GB | 14,582 files / **1.22 GB** |
+
+  `rank_abundance` is excluded because it is 82% of the bytes for 23% of the files, and it is the one kind the drawer shows as a PNG first anyway. Because the mirror is *partial*, `window._ivMirrorSvgUrl()` carries an **allowlist** (`IV_SVG_MIRRORED`) rather than a bare prefix swap — rewriting a `rank_abundance` URL would point the page at an object that does not exist and turn a working NYU retry into a 404. **Keep that allowlist in step with `KINDS` in `scripts/resync_r2_mirror.sh`.**
+
+  ⚠ **SVGs need a bucket CORS policy; PNGs do not.** PNGs reach the page through `<img>`, which is exempt. SVGs are inlined with `fetch()`, which is not. Measured 2026-12-18: a GET from the portal origin returns `200` with **no** `access-control-allow-origin`, and the `OPTIONS` preflight returns **403** — the bucket has no CORS policy at all. Apply `scripts/r2_cors.json`:
+
+  ```
+  aws s3api put-bucket-cors --bucket immunoverse \
+      --cors-configuration file://scripts/r2_cors.json \
+      --endpoint-url https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com
+  ```
+
+  Until both the upload and that policy are done, the client-side fallback is **inert, not broken**: the fetch rejects, it is caught, and the page behaves exactly as it did before (verified).
+
+- **What is deliberately NOT mirrored:** `assets_svg/*_rank_abundance.svg`, and the six bulk research directories (`database/` 256.8 GB, `molecular_catalogue/` 291.0 GB, `raw_MS_result/` 200.1 GB, `normal/` 14.0 GB, `search_space_nt/` 8.1 GB, `search_space_tesorai/` 1.6 GB — ~785 GB total). The portal makes **zero** requests to those six, so mirroring them would not have prevented the outage.
 - **Prefix-matching gotcha:** `_ivMirrorUrl` matches on `IV_NYU_ASSETS + '/'`, not the bare prefix. Without the trailing slash, `.../ImmunoVerse/assets_svg/...` also matches (since `assets` is a prefix of `assets_svg`) and un-mirrored SVGs get rewritten to dead mirror URLs.
 - **In-house cohorts are never mirrored.** Their figures come from `_ih.base` (signed private GCS URLs) which cannot match the NYU public prefix, so they can never be rewritten to a public bucket. See [private datasets] and the in-house hosting rules.
 
@@ -800,6 +821,40 @@ a `.png`.
 ---
 
 ## Change log
+
+### 2026-12-18 (SVG mirror) — code and tooling ready; ⚠ THE UPLOAD AND THE CORS POLICY HAVE NOT BEEN DONE
+
+Goal: take the CORS proxy out of the SVG path, so a flaky proxy stops hiding figures.
+
+**Done and shipped:**
+- `scripts/resync_r2_mirror.sh` generalised to nested trees (`DIRS`) and a kind
+  filter (`KINDS`), plus `--list-only`, which needs **no credentials**. The PNG
+  default path is byte-for-byte unchanged — re-verified, it still selects the same
+  191,222 files.
+- `scripts/r2_cors.json` — the bucket CORS policy the SVG path requires.
+- `window._ivMirrorSvgUrl()` in `index.html` + a last-resort mirror read inside
+  `fetchSvgIfExists()`, after the proxy chain fails and only when the outcome was
+  `'unavailable'` (a real 404 means a byte-identical mirror has nothing either).
+
+**Measured scope:** 14,582 files, 1.22 GB (percentile + spectrum). The full tree is
+18,822 files / 6.75 GB; `rank_abundance` alone is 5.53 GB and is excluded.
+
+**Verified by test, not by assertion:** 7 URL-mapping cases (mirrored kinds rewrite;
+`rank_abundance`, PNGs, signed private-GCS URLs and a lookalike host are all left
+alone; the PNG mapping still refuses the SVG tree) and 4 fallback-order cases
+(proxies dead + mirror has it → served from mirror; real 404 → mirror never
+consulted; mirror CORS-blocked → identical to previous behaviour, no negative cache;
+`rank_abundance` → mirror never attempted).
+
+⚠ **Two steps remain, and both need Cloudflare credentials that no longer exist** —
+the R2 API token was deleted after the 2026-09-01 PNG sync, as the runbook says to:
+
+1. `SUB=assets_svg DIRS="AML NBL" KINDS='(_percentile\.svg|spectrum)' bash scripts/resync_r2_mirror.sh`
+2. apply `scripts/r2_cors.json` with `aws s3api put-bucket-cors` (see the mirror section)
+
+Until both are done the client code is **inert, not broken** — the mirror fetch
+rejects, is caught, and the page behaves exactly as before. Do not record this entry
+as "SVG mirror live"; it is not.
 
 ### 2026-12-18 — "could not be retrieved" was being stored as "does not exist", in two places
 
