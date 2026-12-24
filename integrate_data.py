@@ -528,7 +528,7 @@ def is_excluded_row(row):
 
 
 def implied_cohort_size(enhanced_file, limit=400):
-    """Recover the patient count behind the upstream `recurrence` column.
+    """Recover the cohort size behind the upstream `recurrence` column.
 
     `{CANCER}_final_enhanced.txt` ships a precomputed `recurrence` per peptide,
     rounded to 2 dp, alongside the `samples` list it was computed from. For the
@@ -559,7 +559,7 @@ def implied_cohort_size(enhanced_file, limit=400):
     return None
 
 
-def check_cohort_size(code, enhanced_file, total_patients):
+def check_cohort_size(code, enhanced_file, total_conditions):
     """Warn when our cohort disagrees with the one upstream `recurrence` used.
 
     A mismatch means metadata.txt still lists samples whose peptides were never
@@ -582,16 +582,22 @@ def check_cohort_size(code, enhanced_file, total_patients):
     implied = implied_cohort_size(enhanced_file)
     if implied is None:
         print(f'    [warn] {code}: could not recover cohort size from recurrence column')
-    elif implied != total_patients:
-        print(f'    [WARN] {code}: cohort size {total_patients} from metadata, but the '
+    elif implied != total_conditions:
+        print(f'    [WARN] {code}: cohort size {total_conditions} from metadata, but the '
               f'upstream recurrence column implies {implied} - per-HLA denominators '
               f'are likely inflated for this cancer. Needs the searched-sample list.')
     return implied
 
 
 def load_metadata(filepath):
-    """Load metadata.txt to get per-patient HLA types.
-    Returns: {sample_name: set_of_hla_alleles}, total_unique_patients, per_hla_patient_count
+    """Load metadata.txt to get per-condition HLA types.
+
+    The unit of the cohort is the `biology` column: a biological CONDITION, not
+    a patient. COAD's nine are 172T_KRAS_G12V, CRC-01/03/04/05/08, PDX146 and
+    two conditions of one cell line (HCT 116 and HCT 116 + 5-AZA), so calling
+    them patients was wrong in both directions. Renamed throughout 2026-12-24;
+    no patient identifier exists anywhere in the upstream data.
+    Returns: {sample_name: set_of_hla_alleles}, total_unique_conditions, per_hla_condition_count
 
     Phase-2 rows (see `is_phase2_row`) and `special_note=excluded` rows (see
     `is_excluded_row`) are both skipped entirely, so the cohort here matches the
@@ -600,8 +606,8 @@ def load_metadata(filepath):
     every row.
     """
     sample_hlas = {}
-    patient_hlas = defaultdict(set)  # patient -> set of alleles
-    patients = set()
+    condition_hlas = defaultdict(set)  # biological condition -> set of alleles
+    conditions = set()
     skipped_phase2 = 0
     skipped_excluded = 0
 
@@ -619,7 +625,7 @@ def load_metadata(filepath):
             if is_excluded_row(row):
                 skipped_excluded += 1
                 continue
-            patients.add(biology or sample)
+            conditions.add(biology or sample)
             alleles = set()
             if hla_str:
                 for a in hla_str.split(','):
@@ -627,22 +633,22 @@ def load_metadata(filepath):
                     if norm:
                         alleles.add(norm)
             sample_hlas[sample] = alleles
-            patient_hlas[biology or sample] |= alleles
+            condition_hlas[biology or sample] |= alleles
 
-    # Count how many unique patients carry each allele. `alleles` is a set, so a
-    # patient homozygous at a locus (the raw HLA string lists the allele twice)
+    # Count how many unique conditions carry each allele. `alleles` is a set, so a
+    # condition homozygous at a locus (the raw HLA string lists the allele twice)
     # is counted once — this is NOT where denominators get inflated.
-    hla_patient_count = defaultdict(int)
-    for pat, alleles in patient_hlas.items():
+    hla_condition_count = defaultdict(int)
+    for pat, alleles in condition_hlas.items():
         for a in alleles:
-            hla_patient_count[a] += 1
+            hla_condition_count[a] += 1
 
     if skipped_phase2:
         print(f'    skipped {skipped_phase2} phase2_ metadata rows (no peptide data yet)')
     if skipped_excluded:
         print(f'    skipped {skipped_excluded} special_note=excluded metadata rows (dropped upstream)')
 
-    return sample_hlas, len(patients), dict(hla_patient_count)
+    return sample_hlas, len(conditions), dict(hla_condition_count)
 
 
 # Canonical tokens that must never be treated as "the gene" — variant_type values
@@ -1419,12 +1425,12 @@ def process_cancer(code, immuno_lookup, immuno_stats, transcript_map=None, prime
         return None
 
     # Load metadata for per-HLA sample totals
-    total_patients = 0
-    hla_patient_count = {}
+    total_conditions = 0
+    hla_condition_count = {}
     if metadata_file.exists():
-        _, total_patients, hla_patient_count = load_metadata(metadata_file)
-        print(f'  {code}: {total_patients} patients, {len(hla_patient_count)} unique HLA alleles in metadata')
-        check_cohort_size(code, enhanced_file, total_patients)
+        _, total_conditions, hla_condition_count = load_metadata(metadata_file)
+        print(f'  {code}: {total_conditions} conditions, {len(hla_condition_count)} unique HLA alleles in metadata')
+        check_cohort_size(code, enhanced_file, total_conditions)
 
     # Pre-scan for parent-gene expression so non-self classes get a sensible value.
     expr_by_gene, expr_by_ensg = build_gene_expression_map(enhanced_file)
@@ -1454,7 +1460,13 @@ def process_cancer(code, immuno_lookup, immuno_stats, transcript_map=None, prime
             abund = median_intensity(intens)
             if abund is None:
                 abund = safe_float(r.get('relative_abundance')) or 0
-            qval = safe_float(r.get('best_pep'))
+            # `best_pep` is the minimum MaxQuant posterior error probability
+            # across the peptide's PSMs (df['PEP'].fillna(1).min() in Frank's
+            # post_maxquant.py). It is NOT a q-value: it is unbounded above in
+            # practice (worst value across the public tables is 7087.95) and
+            # most rows exceed any FDR-style 0.01 cutoff. Exported as
+            # `best_pep`; it was mislabelled `qval` until 2026-12-24.
+            best_pep = safe_float(r.get('best_pep'))
             recurrence = safe_float(r.get('recurrence'))
 
             # Expression data
@@ -1514,9 +1526,9 @@ def process_cancer(code, immuno_lookup, immuno_stats, transcript_map=None, prime
             for b in bind:
                 allele = b[0]
                 n_detected = b[4]
-                n_total = hla_patient_count.get(allele, 0)
+                n_total = hla_condition_count.get(allele, 0)
                 # Append total and recurrency to each bind entry
-                b.append(n_total)  # index 6: #Total patients with this HLA
+                b.append(n_total)  # index 6: #Total conditions with this HLA
                 hla_rec = round(n_detected / n_total, 4) if n_total > 0 else None
                 b.append(hla_rec)  # index 7: per-HLA recurrence
                 # index 8: PRIME %rank for THIS allele (lower = more favorable).
@@ -1634,7 +1646,7 @@ def process_cancer(code, immuno_lookup, immuno_stats, transcript_map=None, prime
                 psm,                                                    # 3: psm
                 round(score, 1) if score is not None else None,         # 4: score
                 round(abund, 4) if abund is not None else None,         # 5: abund
-                qval,                                                   # 6: qval
+                best_pep,                                               # 6: best_pep
                 round(tumor, 2) if tumor is not None else None,         # 7: tumorExp
                 round(normal, 2) if normal is not None else None,       # 8: normalExp
                 round(dep, 3) if dep is not None else None,             # 9: depmap
@@ -1647,7 +1659,7 @@ def process_cancer(code, immuno_lookup, immuno_stats, transcript_map=None, prime
                 nuorf_type,                                             # 16: nuorf
                 # New fields:
                 round(recurrence, 4) if recurrence is not None else None,  # 17: recurrence (overall)
-                total_patients,                                            # 18: totalSamples (cohort size)
+                total_conditions,                                            # 18: totalSamples (cohort size)
                 n_samples,                                                 # 19: nSamples (raw files this peptide was seen in)
             ]
 
@@ -1674,8 +1686,8 @@ def process_cancer(code, immuno_lookup, immuno_stats, transcript_map=None, prime
         'safe': safe_count,
         'classes': class_count,
         'genes': len(gene_set),
-        'totalSamples': total_patients,
-        'cols': ['pep', 'gene', 'class', 'psm', 'score', 'abund', 'qval',
+        'totalSamples': total_conditions,
+        'cols': ['pep', 'gene', 'class', 'psm', 'score', 'abund', 'best_pep',
                  'tumorExp', 'normalExp', 'depmap', 'homo', 'unique', 'hlas',
                  'bind', 'atlas', 'ensg', 'nuorf', 'recurrence', 'totalSamples',
                  'nSamples'],
@@ -1700,12 +1712,12 @@ def process_cancer(code, immuno_lookup, immuno_stats, transcript_map=None, prime
     with open(json_dir / f'{code}_detail.json', 'w') as f:
         json.dump(detail, separators=(',', ':'), fp=f)
 
-    print(f'  {code}: {len(rows):>6,} rows, {len(gene_set):>5} genes, {len(detail)} detail entries, {total_patients} patients')
+    print(f'  {code}: {len(rows):>6,} rows, {len(gene_set):>5} genes, {len(detail)} detail entries, {total_conditions} conditions')
     return {
         'code': code, 'name': name, 'group': group,
         'count': len(rows), 'unique': unique_count, 'safe': safe_count,
         'classes': class_count, 'genes': len(gene_set),
-        'totalSamples': total_patients,
+        'totalSamples': total_conditions,
     }
 
 

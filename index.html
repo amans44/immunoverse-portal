@@ -3774,7 +3774,7 @@ Filtering the table by cancer narrows the event count without affecting the 16,6
               <th class="col-stick col-stick-3" data-col="pep" data-tip="The amino acid sequence of the HLA-presented peptide detected by mass spectrometry in tumor immunopeptidomes.">Peptide</th>
               <th data-col="gene" data-tip="Gene of origin for this peptide. For canonical antigens this is the gene symbol; for non-canonical classes it may be the ORF, retroelement, or pathogen source.">Gene</th>
               <th data-col="class" data-tip="Molecular aberration class: how this peptide is produced (e.g. canonical self-antigen, splicing variant, cryptic ORF, endogenous retrovirus, mutation, fusion, pathogen).">Class</th>
-              <th class="sortable" data-col="psm" data-tip="Fraction of immunopeptidome patients in which this peptide was detected. Higher = more frequently shared across patients.">Recurrence</th>
+              <th class="sortable" data-col="psm" data-tip="Fraction of the cohort's biological conditions in which this peptide was detected. A condition is a cell line, a treatment condition, a PDX model or a patient tumour depending on the study, so this is not a patient count. Higher = more frequently shared across conditions.">Recurrence</th>
               <th class="sortable" data-col="abund" data-tip="Median of the peptide's per-sample relative intensity (0-1) across the immunopeptidome samples that detected it. 1.0 = the most abundant peptide in those samples; higher values indicate stronger HLA presentation. Median, not mean or peak — the same definition used in the manuscript.">Abundance</th>
               <th class="sortable" data-col="score" data-tip="Best spectral match score across all MS/MS spectra identifying this peptide. Higher = more confident identification.">Spectral</th>
               <th data-col="window" data-tip="Tumor-to-normal expression ratio (RNA-Seq TPM). Wide = tumor expression far exceeds normal tissue, ideal for therapeutic targeting. Narrow = expressed in normal tissues too.">T/N window</th>
@@ -4674,7 +4674,7 @@ let STATE = {
 };
 // Row column indices (20 cols per row; cancer code appended at r[20])
 const COL = {
-  pep:0, gene:1, cls:2, psm:3, score:4, abund:5, qval:6,
+  pep:0, gene:1, cls:2, psm:3, score:4, abund:5, bestPep:6,
   tumorExp:7, normalExp:8, depmap:9, homo:10, unique:11,
   hlas:12, bind:13, atlas:14, ensg:15, nuorf:16,
   recurrence:17, totalSamples:18, nSamples:19, code:20
@@ -4688,6 +4688,18 @@ const COL = {
                       of a cancer — a denominator, not a per-peptide fact.
    bind[4] is a per-ALLELE detected count; summing it across alleles counts the
    same sample once per allele, so it is never a sample total. */
+/* COL.bestPep was exported as `qval`/`qvalue` until 2026-12-24. It is NOT a
+   q-value and never was. The raw column is `best_pep`, which Frank's
+   post_maxquant.py computes as df['PEP'].fillna(1).min() over the peptide's
+   PSMs — the single best MaxQuant posterior error probability, with missing
+   values forced to 1. A q-value is a tail FDR bounded by 1; a PEP is a
+   per-identification probability and the minimum of a set of them is bounded
+   by nothing we control. COAD alone ships 3 values above 1.0 (max 1.1054) and
+   100 sitting at exactly 1.0, and across all cohorts the worst is 7087.95, so
+   the old label was provably wrong rather than merely loose. Read it as
+   "lower is better, and >= 1 means no confident PSM backed this peptide" —
+   do not threshold it at 0.01 as if it were an FDR, because 75.9% of COAD
+   exceeds that. */
 const DETAIL_CACHE = {};  // {code: {pep: [addq, intens], ...}}
 
 /* ===== Dual-model immunogenicity: DeepImmuno + PRIME ======================
@@ -6296,12 +6308,14 @@ async function downloadAllForPeptide(row, code, btnEl) {
       psm: row[COL.psm],
       nSamples: row[COL.nSamples] != null ? row[COL.nSamples] : intens.length,
       score: row[COL.score],
-      abundanceMedian: row[COL.abund], qvalue: row[COL.qval],
+      abundanceMedian: row[COL.abund], bestPep: row[COL.bestPep],
+      bestPepNote: 'Best (minimum) MaxQuant posterior error probability across this peptide\'s PSMs. Lower is better; >= 1 means no confident PSM. NOT a q-value or an FDR — do not threshold at 0.01.',
       tumorExpression: row[COL.tumorExp], maxGtexNormal: row[COL.normalExp],
       depmap: row[COL.depmap], homogeneity: row[COL.homo],
       uniqueMapping: !!row[COL.unique], hlaLigandAtlas: row[COL.atlas],
       observedHlas: row[COL.hlas], recurrence: row[COL.recurrence],
-      cohortPatients: row[COL.totalSamples], nuorfSubtype: row[COL.nuorf],
+      cohortConditions: row[COL.totalSamples], nuorfSubtype: row[COL.nuorf],
+      cohortConditionsNote: 'Number of distinct biological conditions in the cohort (the `biology` column upstream), which is the denominator of `recurrence`. These are cell lines, treatment conditions, PDX models or patient tumours depending on the study — NOT a patient count. COAD, for example, has 9, two of which are HCT 116 untreated and HCT 116 + 5-AZA.',
       extras: extra,
     }, null, 2));
 
@@ -6317,7 +6331,7 @@ async function downloadAllForPeptide(row, code, btnEl) {
     if (obsRows.length) {
       zip.file(`${stem}/per_hla_observed.csv`, _buildCsv(
         ['HLA', 'Rank %', 'nM', 'Category', 'DeepImmuno (higher=favorable)',
-         'PRIME %rank (lower=favorable)', 'Interpretation', '#Detected', '#TotalPatients', 'Recurrence'],
+         'PRIME %rank (lower=favorable)', 'Interpretation', '#Detected', '#TotalConditionsWithThisHLA', 'Recurrence'],
         obsRows,
       ));
     }
@@ -6392,6 +6406,20 @@ async function downloadAllForPeptide(row, code, btnEl) {
       ``,
       `Figures (PNG, fetched from NYU via Cloudflare proxy):`,
       ...figResults.map(f => `  figures/${f.label}.png  ${f.ok ? '✓' : '✗ (not on NYU server)'}  ${f.url}`),
+      ``,
+      `Four counts that are easy to confuse:`,
+      `  psm                 spectra (PSMs) matched to this peptide. Not samples.`,
+      `  nSamples            immunopeptidome raw files it was detected in.`,
+      `  recurrence          fraction of the cohort's biological conditions that`,
+      `                      detected it, i.e. numerator / cohortConditions.`,
+      `  cohortConditions    distinct biological conditions in the cohort. Cell`,
+      `                      lines, treatment conditions, PDX models or patient`,
+      `                      tumours depending on the study — NOT patients.`,
+      ``,
+      `bestPep is the best (minimum) MaxQuant posterior error probability across`,
+      `this peptide's PSMs. Lower is better; a value >= 1 means no confident PSM`,
+      `backed it. It is NOT a q-value or an FDR — do not threshold it at 0.01.`,
+      `It was mislabelled "qvalue" in bundles downloaded before 2026-12-24.`,
     ];
     zip.file(`${stem}/README.txt`, lines.join('\n'));
 
@@ -6433,7 +6461,7 @@ function downloadObservedHlaCsv() {
   if (!rows.length) { _toast('No observed-HLA records to export', 'err'); return; }
   downloadCsv(
     ['HLA', 'Rank %', 'nM', 'Category', 'DeepImmuno (higher=favorable)',
-     'PRIME %rank (lower=favorable)', 'Interpretation', '#Detected', '#TotalPatients', 'Recurrence'],
+     'PRIME %rank (lower=favorable)', 'Interpretation', '#Detected', '#TotalConditionsWithThisHLA', 'Recurrence'],
     rows,
     _safeFilename(`${code}_${pep}_per_hla_observed.csv`),
   );
@@ -8509,7 +8537,7 @@ function applyFilters() {
     document.getElementById('filterStats').innerHTML = `
       <div class="fs" title="Peptides uniquely mapping to one gene">${bar(nUniq)}<b>${pct(nUniq)}%</b> unique</div>
       <div class="fs" title="Peptides where tumor RNA is >10x the highest normal tissue — wide therapeutic window">${bar(nWide)}<b>${pct(nWide)}%</b> wide T/N</div>
-      <div class="fs" title="Peptides detected in ≥10% of patients — shared targets">${bar(nRecur)}<b>${pct(nRecur)}%</b> recurrent</div>
+      <div class="fs" title="Peptides detected in ≥10% of the cohort's biological conditions — shared targets">${bar(nRecur)}<b>${pct(nRecur)}%</b> recurrent</div>
     `;
   } else {
     document.getElementById('filterStats').innerHTML = '';
@@ -8559,12 +8587,13 @@ function renderRows(rows) {
     const safeIcon = ((r[COL.atlas]||[]).length
       ? `<span class="warn-dot" title="Detected in ${(r[COL.atlas]||[]).length} normal tissue(s) via HLA Ligand Atlas">!</span>`
       : '');
-    // Recurrence column shows ONLY recurrence (fraction of patients). PSM is a separate
+    // Recurrence column shows ONLY recurrence (fraction of the cohort's
+    // biological conditions, NOT of patients). PSM is a separate
     // metric — surfaced via the "Min PSMs" filter, the drawer, and CSV export — so we
     // never mix a raw count into this %-valued column.
     const recVal = r[COL.recurrence] != null ? (r[COL.recurrence]*100).toFixed(0)+'%' : '—';
     const recTip = r[COL.recurrence] != null
-      ? `Detected in ${(r[COL.recurrence]*100).toFixed(0)}% of the ${r[COL.totalSamples]||'?'}-patient ${r[COL.code]} cohort`
+      ? `Detected in ${(r[COL.recurrence]*100).toFixed(0)}% of the ${r[COL.code]} cohort's ${r[COL.totalSamples]||'?'} biological conditions`
       : 'No recurrence data for this cohort';
     const abundTip = `Median per-sample abundance ${(abund).toFixed(3)} — ${abund > 0.9 ? 'top 10% most abundant' : abund > 0.7 ? 'high abundance' : abund > 0.4 ? 'moderate abundance' : 'lower abundance'} in ${r[COL.code]} immunopeptidome`;
     const scoreTip = r[COL.score] ? `Spectral score ${r[COL.score]} — higher = more confident MS/MS identification` : '';
@@ -9605,7 +9634,7 @@ async function openDrawer(r, opts) {
          _upgradeFiguresToSvg pass leaves this one alone. PNG download
          button still downloads the PNG regardless of the current view. -->
     <div class="section-title" data-tip="Rank-abundance curve showing how this peptide's detection frequency (PSM count) compares across the immunopeptidome samples where it was found. A peptide appearing at high abundance across many samples is a strong shared target candidate.">PSM rank-abundance curve</div>
-    <div class="section-subtitle">The peptide's abundance rank in every patient sample that detected it — a flat curve near the top means consistent high abundance across patients.</div>
+    <div class="section-subtitle">The peptide's abundance rank in every immunopeptidome sample that detected it — a flat curve near the top means consistent high abundance across samples.</div>
     <div class="plot-wrap" data-png-url="${rankAbundanceUrl}" data-svg-url="${rankAbundSvgUrl}">
       <button class="dl-figure-btn" title="Download this figure as PNG" onclick="downloadDrawerFigure('${rankAbundanceUrl}','rank_abundance')">${DL_ICON}PNG</button>
       <button class="dl-figure-btn svg-toggle-btn" data-state="png" hidden title="Switch to higher-resolution SVG view" onclick="toggleRankAbundanceSvg(this)">SVG</button>
@@ -9621,11 +9650,11 @@ async function openDrawer(r, opts) {
     <!-- ============ DATA TABLES (moved below the plots, May 2026) ============ -->
     ${intensBlock ? `
     <div class="section-title" data-tip="Raw mass spectrometry signal intensity for this peptide across individual immunopeptidome samples. Higher intensity = more copies of this peptide are being presented on the tumor cell surface in that sample. Consistent detection across multiple samples supports the peptide as a shared (not private) target.">Per-sample MS intensity (top ${Math.min(intens.length,10)} of ${intens.length})</div>
-    <div class="section-subtitle">Normalized MS intensity in the individual patient samples that detected this peptide — consistent high bars across samples indicate a shared, robustly presented target.</div>
+    <div class="section-subtitle">Normalized MS intensity in the individual immunopeptidome samples that detected this peptide — consistent high bars across samples indicate a shared, robustly presented target.</div>
     ${intensBlock}` : ''}
 
-    <div class="section-title" data-tip="Every HLA allele on which this peptide was actually detected. SB = NetMHCpan strong binder (rank &lt; 0.5%). US Freq is the share of the population carrying that allele. DeepImmuno and PRIME %rank are two independent immunogenicity predictions for that exact allele; the definitions and cutoffs are stated in the grey text under the table. Recurrence is the fraction of patients with that HLA who present this peptide.">Per-HLA binding — observed samples${bind.length ? `<button class="dl-inline-btn" title="Download this table as CSV" onclick="downloadObservedHlaCsv()">${DL_ICON}<span>CSV</span></button>` : ''}</div>
-    <div class="section-subtitle">Each HLA allele on which this peptide was actually detected, with NetMHCpan binding strength, US population frequency, both immunogenicity predictions for that exact allele, and per-patient recurrence.</div>
+    <div class="section-title" data-tip="Every HLA allele on which this peptide was actually detected. SB = NetMHCpan strong binder (rank &lt; 0.5%). US Freq is the share of the population carrying that allele. DeepImmuno and PRIME %rank are two independent immunogenicity predictions for that exact allele; the definitions and cutoffs are stated in the grey text under the table. Recurrence is the fraction of the cohort’s biological conditions carrying that HLA which present this peptide — conditions, not patients.">Per-HLA binding — observed samples${bind.length ? `<button class="dl-inline-btn" title="Download this table as CSV" onclick="downloadObservedHlaCsv()">${DL_ICON}<span>CSV</span></button>` : ''}</div>
+    <div class="section-subtitle">Each HLA allele on which this peptide was actually detected, with NetMHCpan binding strength, US population frequency, both immunogenicity predictions for that exact allele, and per-condition recurrence.</div>
     <div class="bind-wrap">
       <table class="bind-table">
         <thead><tr><th>HLA</th><th>Rank %</th><th>Affinity (nM)</th><th>Category</th><th>US Freq.</th>
@@ -9645,7 +9674,7 @@ async function openDrawer(r, opts) {
         <div class="lg-row">Interpretation: <b style="color:var(--accent-lime)">green</b> both models favorable ·
           <b style="color:var(--immuno-borderline)">amber</b> one favorable, the other just short ·
           <b style="color:#f87171">red</b> the two models disagree substantially</div>
-        <div class="lg-row">Recur. = #Detected / #Total patients with this HLA</div>
+        <div class="lg-row">Recur. = #Detected / #Total cohort conditions with this HLA</div>
       </div>
       ${immunoTherapyHtml(bindSorted, pep)}
     </div>
@@ -9839,7 +9868,7 @@ function updateCsvLink(filt) {
   // Build a data URI CSV of the currently filtered rows (with all integrated columns)
   const header = [
     'cancer','peptide','length','gene','ensg','class','nuorf_subtype',
-    'psm','n_samples','score','abundance_median','qval','recurrence','cohort_patients',
+    'psm','n_samples','score','abundance_median','best_pep','recurrence','cohort_conditions',
     'tumor_expr','max_gtex','t_n_ratio','depmap','homogeneity','unique','safe',
     'hlas','binding_detail','normal_tissues'
   ];
@@ -9856,7 +9885,7 @@ function updateCsvLink(filt) {
       r[COL.code], r[COL.pep], r[COL.pep].length, r[COL.gene]||'', r[COL.ensg]||'',
       r[COL.cls], r[COL.nuorf]||'',
       r[COL.psm], r[COL.nSamples]!=null ? r[COL.nSamples] : '',
-      r[COL.score]||'', r[COL.abund]||'', r[COL.qval]||'',
+      r[COL.score]||'', r[COL.abund]||'', r[COL.bestPep]||'',
       r[COL.recurrence]!=null ? r[COL.recurrence] : '', r[COL.totalSamples]||'',
       tExp||'', nExp||'', ratio,
       r[COL.depmap]!=null?r[COL.depmap]:'', r[COL.homo]!=null?r[COL.homo]:'',

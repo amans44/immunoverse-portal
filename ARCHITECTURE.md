@@ -74,7 +74,7 @@ and conflating them produced all four of Frank's 2026-12-23 corrections:
 |---|---|---|
 | `psm` (3) | MS/MS spectra assigned to the peptide. One sample can give many. | `n_psm` |
 | `nSamples` (19) | Immunopeptidome **raw files** it was detected in. This is "how many samples". | `len(detailed_intensity)` |
-| `totalSamples` (18) | Size of the whole cancer cohort — a denominator, identical on every row of a cancer. Counts **conditions, not patients** (see below). | metadata `biology`, minus phase-2 AND `special_note=excluded` rows |
+| `totalSamples` (18) | Size of the whole cancer cohort — a denominator, identical on every row of a cancer. Counts **biological conditions, not patients**; exported as `cohort_conditions` / `cohortConditions` since 2026-12-24. | metadata `biology`, minus phase-2 AND `special_note=excluded` rows |
 
 The raw `samples` column is a fourth thing again: *biological conditions*, always
 `<=` `detailed_intensity` (equal on 12,203 of 26,546 rows). COAD `SLMEQIPHL` has
@@ -866,6 +866,66 @@ a `.png`.
 
 ## Change log
 
+### 2026-12-24b — `qval` renamed to `best_pep`, and "patients" renamed to conditions
+
+Two mislabels, both ours rather than Frank's, both found by the 2026-12-24
+investigation and deferred at the time. Neither changes a single number; both
+change what the numbers claim to be.
+
+**`qval` was never a q-value.** The column is `best_pep`, which Frank's
+`post_maxquant.py:492` computes as `df['PEP'].fillna(1).min()` over the
+peptide's PSMs. Measured on the shipped tables: 26,546 values, max
+**7087.95036**, **82 above 1.0**, 1,057 at exactly 1.0, and 84.7% above 0.01.
+A q-value is a tail FDR bounded by 1, so the old name was provably wrong, not
+merely loose — and anyone filtering the CSV at 0.01 as if it were an FDR would
+have thrown away three quarters of COAD. Renamed in `COL` (`COL.bestPep`), the
+`cols` array written by `integrate_data.py` and `integrate_inhouse.py`, the
+filtered-CSV header (`best_pep`) and `peptide.json` (`bestPep`), with the
+"lower is better, >= 1 means no confident PSM, do not threshold at 0.01"
+caveat written into `peptide.json`, the bundle README and a code comment.
+
+**"Patients" was the wrong noun everywhere.** The cohort unit is the metadata
+`biology` column: COAD's nine are `172T_KRAS_G12V`, `CRC-01/03/04/05/08`,
+`PDX146`, and `HCT 116` plus `HCT 116 5AZA` — one cell line under two treatment
+conditions. So the old wording was wrong in both directions at once: it counted
+two conditions of one cell line as two patients, and a PDX model as a patient.
+Changed to **"biological conditions"** in seven user-visible strings (the
+Recurrence column tooltip and its per-row tooltip, the "detected in >=10%"
+facet, the per-HLA legend and section text, and two chart subtitles that said
+"patient sample" where they meant "immunopeptidome sample"), in both CSV
+exports (`cohort_patients` -> `cohort_conditions`,
+`#TotalPatients` -> `#TotalConditionsWithThisHLA`), in `peptide.json`
+(`cohortPatients` -> `cohortConditions`), and throughout the build scripts
+(`total_patients` -> `total_conditions`, `hla_patient_count` ->
+`hla_condition_count`, `patient_hlas` -> `condition_hlas`, 39 identifiers in
+all, plus the build-log lines that printed "9 patients").
+
+Deliberately NOT "samples": `nSamples` already means raw files, and reusing the
+word for the cohort denominator would recreate the exact conflation being fixed.
+SLMEQIPHL is 2 of 9 **conditions** and 15 **samples** and 163 **PSMs** — three
+different numbers that all used to be reachable by the word "samples".
+
+Nine remaining uses of "patient" were left alone on purpose, because they really
+are about people: therapy reach ("larger patient population that can be
+targeted"), the clinical caveat on the variant callout, and TCRs "recovered from
+patients or healthy donors".
+
+**Verified** by serving the edited `index.html` with gating off against the live
+`data_js/`: `COL.qval` is `undefined` with zero references left in the page,
+the filtered CSV header reads
+`...,abundance_median,best_pep,recurrence,cohort_conditions,...` with
+`cohort_conditions` = 9, every rendered Recurrence tooltip reads "Detected in
+N% of the {CODE} cohort's M biological conditions", the per-HLA legend reads
+"#Detected / #Total cohort conditions with this HLA", no rendered string
+matches `-patient` or "of patients", and the console is clean. The build
+scripts were re-run at function level afterwards: all 21 cancers still
+reproduce `recurrence` exactly (cohort == implied, 0 mismatches), so the
+rename changed no value.
+
+**Mirrors not updated** — `/reviewers/` and `/demo/` keep the old names and the
+old wording. `/reviewers/` is under a do-not-touch rule; `/demo/` is a pinned
+snapshot.
+
 ### 2026-12-24 (investigation) — the cohort denominator, `best_pep`, and the coverage table
 
 Three questions we had been holding for Frank. Two turned out to be answerable
@@ -889,8 +949,10 @@ from 19/21 cancers to **21/21**, and `check_cohort_size()` now warns for none.
   `HCT 116 5AZA` separately (one cell line, two conditions); KIRC counts
   `p104_primary` and `p104_metastasis` separately (one patient). There is no
   patient-ID column anywhere in the metadata, so a true per-patient recurrence
-  is not computable from what upstream sends. The UI label should say "samples",
-  not "patients" — **still to do, pending Frank's preference.**
+  is not computable from what upstream sends. **The relabel SHIPPED 2026-12-24**
+  as "biological conditions" rather than "samples": "samples" was already taken
+  by `nSamples` (raw files), and using it for both would have recreated exactly
+  the conflation being fixed — SLMEQIPHL is 2 of 9 *conditions* but 15 *samples*.
 - The filter is per-ROW, not per-study. `PXD023805_JPST001069_faims` has 16 of
   its 17 biologies excluded but keeps `172T_KRAS_G12V`, present in 81 COAD rows.
   A comment in `check_cohort_size()` asserting that study was absent was false
@@ -905,10 +967,24 @@ tables settle it independently: **`best_pep` ranges up to 7087.95, with 82 rows
 above 1.0**, which no q-value can be. 84.7% of rows exceed 0.01 despite having
 passed FDR control, because the real q-values (`mokapot q-value`, and a
 cumulative decoy fraction) stay upstream and never reach us.
-- **Rename NOT yet done** — it is export-only (`peptide.json` + the filtered CSV),
-  nothing on screen reads it, and the rename should land with the caveat that
-  `best_pep == 1.0` (1,057 rows) means "no MaxQuant PEP, Tesorai-only ID" rather
-  than a bad identification, or users will discard good hits.
+- **Rename SHIPPED 2026-12-24.** `COL.qval` -> `COL.bestPep`; the data `cols`
+  entry, the filtered CSV header and `peptide.json` all say `best_pep` /
+  `bestPep`. Both exports carry the caveat inline, because `best_pep == 1.0`
+  (1,057 rows) means "no MaxQuant PEP, Tesorai-only ID" rather than a bad
+  identification, and users would otherwise discard good hits. Re-measured on
+  the shipped tables at rename time: 26,546 values, min 4.11e-119, max
+  7087.95036, 82 above 1.0 (6 of them LUAD), 1,057 at exactly 1.0, 84.7% above
+  0.01. The `cols` rename needs a data rebuild to appear, but it is NOT a
+  lockstep change: nothing in `index.html` looks the column up by name
+  (`ivAddInhouseToSearch` builds a name->index map but never asks for this
+  column), so old data with new code and new data with old code both work.
+- `preprocess.py` still writes `qval` and is left alone: `README.md` marks it
+  legacy and the Action does not run it.
+- The chat agent's `qval` (in `../immunoVerse_agent/tesorai_router.py`) is a
+  DIFFERENT column — it reads TesOrAI search output, not portal `cols`, so this
+  rename does not touch it. Worth noting though that its synonym map at line 42
+  lists `pep` as an alias for `qval`, which is the same conflation in the other
+  codebase. Not changed here; agent changes need AGENT_ARCHITECTURE.md §14 first.
 
 **3. Population coverage — the formula is fine; the frequency table is not.**
 `1 - prod(1 - f)` over the presenting alleles, flat across loci. The statistical
@@ -1118,7 +1194,9 @@ Also renamed in the two CSV exports, because the old names asserted the wrong
 thing: `abund_rank` -> `abundance_median`, `total_patients` -> `cohort_patients`,
 and `n_samples` added next to `psm`. `peptide.json` in the Download-all ZIP gains
 `nSamples` and renames `abundance` -> `abundanceMedian`, `totalSamples` ->
-`cohortPatients`.
+`cohortPatients`. (`cohort_patients` / `cohortPatients` were themselves renamed
+to `cohort_conditions` / `cohortConditions` on 2026-12-24 — the 2026-12-23 pass
+fixed which number was shown but kept the wrong noun.)
 
 **Verified locally** by rebuilding COAD into a scratch tree and serving the edited
 `index.html` against it: SLMEQIPHL -> `abund 0.4401`, `nSamples 15`, psm 163

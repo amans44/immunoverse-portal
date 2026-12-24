@@ -137,7 +137,7 @@
 
   var SHARE_ID = qp('s');
   var TOKEN = null, DATASET = null, CODE = null, SCOPE = null, PEPTIDE = null, PD = null, DETAIL = null;
-  var COL = {pep:0,gene:1,cls:2,psm:3,score:4,abund:5,qval:6,tumorExp:7,normalExp:8,depmap:9,homo:10,unique:11,hlas:12,bind:13,atlas:14,ensg:15,nuorf:16,recurrence:17,totalSamples:18};
+  var COL = {pep:0,gene:1,cls:2,psm:3,score:4,abund:5,bestPep:6,tumorExp:7,normalExp:8,depmap:9,homo:10,unique:11,hlas:12,bind:13,atlas:14,ensg:15,nuorf:16,recurrence:17,totalSamples:18};
 
   if (!SHARE_ID) { document.getElementById('gate').innerHTML = '<h1>Invalid link</h1><p class="sub">This share link is missing its id.</p>'; }
 

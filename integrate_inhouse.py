@@ -224,7 +224,7 @@ def _detected_samples(r):
     Used to compute in-house recurrence. The in-house final_enhanced.txt carries no
     precomputed `recurrence` column (unlike the public Dropbox tables), and the
     detection-sample identifiers (e.g. D425, MED411) line up exactly with the
-    metadata `biology` patients, so #detected / #patients is a well-defined fraction."""
+    metadata `biology` conditions, so #detected / #conditions is a well-defined fraction."""
     d = I.safe_eval(r.get('presented_by_each_sample_hla', ''))
     if isinstance(d, dict) and d:
         return set(d.keys())
@@ -243,17 +243,17 @@ def process_inhouse(source_dir: Path, code: str, name: str, group: str):
     # MB ships MB_metadata.txt; OS ships metadata.txt — match both.
     metadata_file = next(iter(source_dir.glob('*metadata.txt')), None)
 
-    total_patients = 0
-    hla_patient_count = {}
+    total_conditions = 0
+    hla_condition_count = {}
     if metadata_file and metadata_file.exists():
-        _, total_patients, hla_patient_count = I.load_metadata(metadata_file)
+        _, total_conditions, hla_condition_count = I.load_metadata(metadata_file)
 
     expr_by_gene, expr_by_ensg = I.build_gene_expression_map(enhanced_file)
 
-    # Recurrence denominator: the cohort's patient count from metadata. If metadata
+    # Recurrence denominator: the cohort's biological-condition count from metadata. If metadata
     # is missing, fall back to the number of distinct samples peptides were ever
     # detected in (the detection-sample universe), so recurrence stays a sane 0–1.
-    recur_denom = total_patients
+    recur_denom = total_conditions
     if not recur_denom:
         universe = set()
         with open(enhanced_file, 'r', encoding='utf-8') as f:
@@ -295,9 +295,15 @@ def process_inhouse(source_dir: Path, code: str, name: str, group: str):
             abund = I.median_intensity(intens)
             if abund is None:
                 abund = I.safe_float(r.get('relative_abundance')) or 0
-            qval = I.safe_float(r.get('best_pep'))
+            # `best_pep` is the minimum MaxQuant posterior error probability
+            # across the peptide's PSMs (df['PEP'].fillna(1).min() in Frank's
+            # post_maxquant.py). It is NOT a q-value: it is unbounded above in
+            # practice (worst value across the public tables is 7087.95) and
+            # most rows exceed any FDR-style 0.01 cutoff. Exported as
+            # `best_pep`; it was mislabelled `qval` until 2026-12-24.
+            best_pep = I.safe_float(r.get('best_pep'))
             # No precomputed `recurrence` column in-house -> derive it as
-            # (#samples detected in) / (cohort patients). Without this the frontend
+            # (#samples detected in) / (cohort conditions). Without this the frontend
             # falls back to showing the raw PSM count in the recurrence column.
             recurrence = I.safe_float(r.get('recurrence'))
             if recurrence is None and recur_denom:
@@ -341,7 +347,7 @@ def process_inhouse(source_dir: Path, code: str, name: str, group: str):
 
             hlas, bind = I.parse_bind_data(r, immuno_lookup)
             for b in bind:
-                n_total = hla_patient_count.get(b[0], 0)
+                n_total = hla_condition_count.get(b[0], 0)
                 b.append(n_total)
                 b.append(round(b[4] / n_total, 4) if n_total > 0 else None)
 
@@ -446,13 +452,13 @@ def process_inhouse(source_dir: Path, code: str, name: str, group: str):
                 pep, gene, cls, psm,
                 round(score, 1) if score is not None else None,
                 round(abund, 4) if abund is not None else None,
-                qval,
+                best_pep,
                 round(tumor, 2) if tumor is not None else None,
                 round(normal, 2) if normal is not None else None,
                 round(dep, 3) if dep is not None else None,
                 homo, uniq, hlas, bind, atlas, ensg, nuorf_type,
                 round(recurrence, 4) if recurrence is not None else None,
-                total_patients,   # 18: totalSamples (cohort size)
+                total_conditions,   # 18: totalSamples (cohort size)
                 n_samples,        # 19: nSamples (raw files this peptide was seen in)
             ])
             class_count[cls] = class_count.get(cls, 0) + 1
@@ -466,9 +472,9 @@ def process_inhouse(source_dir: Path, code: str, name: str, group: str):
     out = {
         'code': code, 'name': name, 'group': group,
         'count': len(rows), 'unique': unique_count, 'safe': safe_count,
-        'classes': class_count, 'genes': len(gene_set), 'totalSamples': total_patients,
+        'classes': class_count, 'genes': len(gene_set), 'totalSamples': total_conditions,
         'inhouse': True,   # frontend flag: no-prefix assets + private signed-URL base
-        'cols': ['pep', 'gene', 'class', 'psm', 'score', 'abund', 'qval',
+        'cols': ['pep', 'gene', 'class', 'psm', 'score', 'abund', 'best_pep',
                  'tumorExp', 'normalExp', 'depmap', 'homo', 'unique', 'hlas',
                  'bind', 'atlas', 'ensg', 'nuorf', 'recurrence', 'totalSamples',
                  'nSamples'],
