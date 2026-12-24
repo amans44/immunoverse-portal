@@ -112,7 +112,7 @@
         "pseudogene": 36
       },
       "genes": 1490,
-      "totalSamples": 35
+      "totalSamples": 9
     },
     {
       "code": "DLBC",
@@ -217,7 +217,7 @@
         "pseudogene": 15
       },
       "genes": 349,
-      "totalSamples": 18
+      "totalSamples": 17
     },
     {
       "code": "LIHC",
