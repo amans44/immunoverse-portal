@@ -65,6 +65,33 @@ Two independent sync flows, both daily:
   (`26,546`, = table rows) and its surplus (`9,879` = 26,546 − 16,667) are also hard-coded
   and must follow the data.
 
+#### The three counts per peptide — PSMs, samples, cohort (do not mix them)
+
+A peptide row carries three numbers that all look like "how often was this seen",
+and conflating them produced all four of Frank's 2026-12-23 corrections:
+
+| Row slot | What it counts | Source column |
+|---|---|---|
+| `psm` (3) | MS/MS spectra assigned to the peptide. One sample can give many. | `n_psm` |
+| `nSamples` (19) | Immunopeptidome **raw files** it was detected in. This is "how many samples". | `len(detailed_intensity)` |
+| `totalSamples` (18) | Size of the whole cancer cohort — a denominator, identical on every row of a cancer. | metadata `biology`, phase-2 rows excluded |
+
+The raw `samples` column is a fourth thing again: *biological conditions*, always
+`<=` `detailed_intensity` (equal on 12,203 of 26,546 rows). COAD `SLMEQIPHL` has
+15 raw files from the 2 conditions `HCT 116 5AZA` / `HCT 116`; Frank confirmed 15
+is the figure to display. Per-allele detected counts (`bind[4]`) must never be
+summed into a sample total — that counts one sample once per presenting allele.
+
+#### Abundance = median of `detailed_intensity`
+
+`abund` (row slot 5, and the table's default sort) is `median(detailed_intensity)`
+— Frank's uniform definition, matching the manuscript and his Dash app. It is NOT
+the raw `relative_abundance` column, which the portal used until 2026-12-23 and
+which differs from the median on 26,545 of 26,546 rows (up to 0.996). Helpers:
+`parse_detailed_intensity()` and `median_intensity()` in `integrate_data.py`, used
+by `integrate_inhouse.py` too. `relative_abundance` remains only as a fallback for
+a row that ships no `detailed_intensity`; none exists today.
+
 #### Aberration classes — 13 in the vocabulary, 11 public
 
 `CLASS_ORDER` (index.html) is the master list and the display order. The public
@@ -290,7 +317,7 @@ Three layers, in increasing visibility:
 Top-to-bottom, the peptide drawer now lays out as:
 
 1. **Drawer header** — peptide, copy/bookmark/Download-all buttons
-2. **Pill row** — aa count, PSMs, abundance, recurrence, etc.
+2. **Pill row** — aa count, PSMs, **samples** (`nSamples`), abundance (median), recurrence, cohort size. Each pill carries a `title` saying exactly what it counts; the cohort pill used to read "35 patients" and was mistaken for a per-peptide figure.
 3. **`heroCallout`** — includes the collapsible "Show raw annotation" details
 4. **Presentation metrics** — four-bar at-a-glance score block
 5. **Expression window (RNA · TPM)** — tumor median vs max GTEx normal
@@ -300,7 +327,7 @@ Top-to-bottom, the peptide drawer now lays out as:
 9. **PSM rank-abundance** plot — **PNG-first** with optional "SVG" toggle
 10. **Per-sample MS intensity** (table-like bar block) — `intensBlock`
 11. **Per-HLA binding — observed samples** (table)
-12. **Population coverage estimate** (data block)
+12. **Population coverage estimate** (data block) — the sample count in its last line comes from `nSamples`, never from summing `bind[4]`
 13. **Extended NetMHCpan 4.1 panel** (table)
 14. **Normal-tissue safety** (table)
 15. **Therapeutic interpretation** (paragraph)
@@ -821,6 +848,73 @@ a `.png`.
 ---
 
 ## Change log
+
+### 2026-12-23 (Frank's four SLMEQIPHL corrections) — ⚠ CODE ONLY; THE DATA REBUILD HAS NOT SHIPPED
+
+Frank reviewed COAD `SLMEQIPHL` (CKAP2 p.K606Rfs*14) against his own Dash app and
+reported four numbers. All four were confirmed against the raw table and fixed.
+
+| # | Portal showed | Correct | Cause |
+|---|---|---|---|
+| 1 | abundance `0.536` | `0.440` | read the `relative_abundance` column; Frank's uniform definition is the **median of `detailed_intensity`** |
+| 2 | "**35** patients" | cohort size, not a peptide fact | `totalSamples` pill was labelled as if it described the peptide |
+| 3 | "Detected across **6** immunopeptidome sample(s)" | `15` | summed the per-ALLELE detected counts (`bind[4]` = 2+2+2), counting one sample once per allele |
+| 4 | "Recurrent across **163** immunopeptidome samples" | `15` samples, 163 PSMs | `interp()` read the PSM count as a sample count |
+
+**Abundance is now `median(detailed_intensity)`** (`median_intensity()` /
+`parse_detailed_intensity()` in `integrate_data.py`, mirrored in
+`integrate_inhouse.py`). This is **not** a rounding fix and **not** cosmetic:
+across all 21 cancers `relative_abundance` differs from the median on 26,545 of
+26,546 rows, by up to 0.996. `abund` is the table's DEFAULT SORT COLUMN, so the
+atlas reorders when the data is rebuilt. `relative_abundance` survives only as a
+fallback for a row with no `detailed_intensity` — no such row exists today.
+
+**New row column `nSamples` at index 19** = `len(detailed_intensity)` = the number
+of immunopeptidome **raw files** the peptide was detected in. Rows are now 20
+columns and the frontend appends the cancer code at **`r[20]`** (`COL.code` moved
+from 19 to 20; `loadAll()` pads legacy rows to 20 with `nSamples = null`).
+
+Three counts that were being mixed up, now documented at `COL` in `index.html`:
+`psm` (spectra), `nSamples` (raw files), `totalSamples` (cohort denominator).
+`detailed_intensity` is >= the `samples` column on every row and equal on only
+12,203 of 26,546 — `samples` lists *biological conditions*. SLMEQIPHL's 15 raw
+files come from 2 conditions (`HCT 116 5AZA`, `HCT 116`); Frank confirmed 15 is
+the right figure to show.
+
+Also renamed in the two CSV exports, because the old names asserted the wrong
+thing: `abund_rank` -> `abundance_median`, `total_patients` -> `cohort_patients`,
+and `n_samples` added next to `psm`. `peptide.json` in the Download-all ZIP gains
+`nSamples` and renames `abundance` -> `abundanceMedian`, `totalSamples` ->
+`cohortPatients`.
+
+**Verified locally** by rebuilding COAD into a scratch tree and serving the edited
+`index.html` against it: SLMEQIPHL -> `abund 0.4401`, `nSamples 15`, psm 163
+unchanged; drawer reads "15 samples", "0.440 abund. (median)", "cohort 35",
+"Detected in 15 immunopeptidome samples (163 PSMs)", "Recurrent across 15
+immunopeptidome samples (163 PSMs)"; all 26,546 rows load across 21 cancers with
+`COL.code` intact; both CSVs export 24/24 header/field; no console errors.
+
+> **⚠ These two must ship together.** Until `data_js/` is rebuilt, 20 of the 21
+> cancers still carry `relative_abundance` in `abund` and would show it under the
+> new "(median)" label. Rebuild via the GitHub Action (`workflow_dispatch`), not
+> locally — see the 2026-12-15 entry's rebuild trap.
+>
+> **`/reviewers/` and `/demo/` are NOT updated.** They carry their own
+> `data_js/` and their own copy of `index.html`, so after this ships they will
+> disagree with the main portal on every abundance value and on points 2-4.
+> `/reviewers/` is the paper-reviewer mirror; refreshing it is the manual
+> pull -> `sync_reviewers.py` -> copy -> push dance.
+>
+> **The chat agent is a separate repo** (`../immunoVerse_agent/`) and was not
+> touched; if it narrates abundance or sample counts it still has the old
+> definitions.
+
+**Point 2 has a second, older half.** The `35` itself is the COAD cohort size the
+2026-12-15 denominator work *deliberately left flagged*: metadata says 35, the
+upstream `recurrence` column implies 9, and the build still prints
+`[WARN] COAD: cohort size 35 from metadata, but the upstream recurrence column
+implies 9`. Relabelling the pill does not settle the number — that still needs
+Frank's searched-sample list for COAD and KIRC.
 
 ### 2026-12-18 (SVG mirror) — code and tooling ready; ⚠ THE UPLOAD AND THE CORS POLICY HAVE NOT BEEN DONE
 

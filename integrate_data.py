@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import statistics
 import sys
 import time
 import urllib.request
@@ -291,6 +292,45 @@ def safe_eval(s):
         return ast.literal_eval(s)
     except Exception:
         return None
+
+
+def parse_detailed_intensity(raw):
+    """Parse the `detailed_intensity` column into a list of per-sample values.
+
+    The column holds ONE value per immunopeptidome raw file in which the peptide
+    was detected, e.g. 15 values for a peptide seen in 15 .raw files. It is NOT
+    the same length as the `samples` column, which lists *biological conditions*
+    (verified across all 21 cancers: `detailed_intensity` is >= `samples` on
+    every row, equal on 12,203 of 26,546 and longer on the other 14,343 — e.g.
+    COAD SLMEQIPHL has 15 intensities from the 2 conditions
+    "HCT 116 5AZA,HCT 116"). It is never empty.
+
+    Returns a list of floats rounded to 4 dp, in file order.
+    """
+    parsed = safe_eval(raw)
+    if not isinstance(parsed, (list, tuple)):
+        return []
+    out = []
+    for val in parsed:
+        f = safe_float(val)
+        if f is not None:
+            out.append(round(f, 4))
+    return out
+
+
+def median_intensity(values):
+    """Median of the per-sample intensities — the portal's `abund` column.
+
+    Frank's definition, uniform across the manuscript and his Dash app: the
+    peptide's abundance is the MEDIAN of `detailed_intensity`, not the separate
+    upstream `relative_abundance` column the portal used until 2026-12-23.
+    The two are genuinely different numbers (relative_abundance is not the
+    median, mean, min or max of detailed_intensity on any row but one out of
+    26,546 — differences run up to 0.996), so this is not a rounding fix.
+    """
+    if not values:
+        return None
+    return round(statistics.median(values), 4)
 
 
 def normalize_hla(allele):
@@ -1354,7 +1394,16 @@ def process_cancer(code, immuno_lookup, immuno_stats, transcript_map=None, prime
             cls = r.get('typ', '').strip() or 'self_gene'
             psm = safe_int(r.get('n_psm'))
             score = safe_float(r.get('highest_score'))
-            abund = safe_float(r.get('relative_abundance')) or 0
+            # Abundance = MEDIAN of the per-sample `detailed_intensity` values
+            # (Frank's uniform definition — see median_intensity). The old
+            # `relative_abundance` column is kept only as a fallback for a row
+            # that somehow ships no detailed_intensity; no such row exists in
+            # any of the 21 cancers today.
+            intens = parse_detailed_intensity(r.get('detailed_intensity', ''))
+            n_samples = len(intens)
+            abund = median_intensity(intens)
+            if abund is None:
+                abund = safe_float(r.get('relative_abundance')) or 0
             qval = safe_float(r.get('best_pep'))
             recurrence = safe_float(r.get('recurrence'))
 
@@ -1444,14 +1493,8 @@ def process_cancer(code, immuno_lookup, immuno_stats, transcript_map=None, prime
                                 str(entry[3]) if entry[3] else ''
                             ])
 
-            # Parse detailed_intensity
-            intens_raw = safe_eval(r.get('detailed_intensity', ''))
-            intens = []
-            if isinstance(intens_raw, (list, tuple)):
-                for val in intens_raw:
-                    f = safe_float(val)
-                    if f is not None:
-                        intens.append(round(f, 4))
+            # `intens` (detailed_intensity) was already parsed above, where the
+            # abundance median is computed from it.
 
             # Track immunogenicity lookup stats (diagnostic only).
             for b in bind:
@@ -1510,8 +1553,8 @@ def process_cancer(code, immuno_lookup, immuno_stats, transcript_map=None, prime
             if addq or intens or extra:
                 detail[pep] = [addq, intens, extra]
 
-            # Build the row: 18 columns matching the COL indices in index.html
-            # + 2 new fields: recurrence (overall) and totalSamples
+            # Build the row: 20 columns matching the COL indices in index.html
+            # (17 original + recurrence, totalSamples, nSamples)
             row_data = [
                 pep,                                                    # 0: pep
                 gene,                                                   # 1: gene
@@ -1532,7 +1575,8 @@ def process_cancer(code, immuno_lookup, immuno_stats, transcript_map=None, prime
                 nuorf_type,                                             # 16: nuorf
                 # New fields:
                 round(recurrence, 4) if recurrence is not None else None,  # 17: recurrence (overall)
-                total_patients,                                            # 18: totalSamples
+                total_patients,                                            # 18: totalSamples (cohort size)
+                n_samples,                                                 # 19: nSamples (raw files this peptide was seen in)
             ]
 
             rows.append(row_data)
@@ -1561,7 +1605,8 @@ def process_cancer(code, immuno_lookup, immuno_stats, transcript_map=None, prime
         'totalSamples': total_patients,
         'cols': ['pep', 'gene', 'class', 'psm', 'score', 'abund', 'qval',
                  'tumorExp', 'normalExp', 'depmap', 'homo', 'unique', 'hlas',
-                 'bind', 'atlas', 'ensg', 'nuorf', 'recurrence', 'totalSamples'],
+                 'bind', 'atlas', 'ensg', 'nuorf', 'recurrence', 'totalSamples',
+                 'nSamples'],
         'rows': rows,
     }
 

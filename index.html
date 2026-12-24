@@ -3775,7 +3775,7 @@ Filtering the table by cancer narrows the event count without affecting the 16,6
               <th data-col="gene" data-tip="Gene of origin for this peptide. For canonical antigens this is the gene symbol; for non-canonical classes it may be the ORF, retroelement, or pathogen source.">Gene</th>
               <th data-col="class" data-tip="Molecular aberration class: how this peptide is produced (e.g. canonical self-antigen, splicing variant, cryptic ORF, endogenous retrovirus, mutation, fusion, pathogen).">Class</th>
               <th class="sortable" data-col="psm" data-tip="Fraction of immunopeptidome patients in which this peptide was detected. Higher = more frequently shared across patients.">Recurrence</th>
-              <th class="sortable" data-col="abund" data-tip="Relative abundance rank (0-1) within the cancer immunopeptidome. 1.0 = most abundant peptide; higher values indicate stronger HLA presentation.">Abundance</th>
+              <th class="sortable" data-col="abund" data-tip="Median of the peptide's per-sample relative intensity (0-1) across the immunopeptidome samples that detected it. 1.0 = the most abundant peptide in those samples; higher values indicate stronger HLA presentation. Median, not mean or peak — the same definition used in the manuscript.">Abundance</th>
               <th class="sortable" data-col="score" data-tip="Best spectral match score across all MS/MS spectra identifying this peptide. Higher = more confident identification.">Spectral</th>
               <th data-col="window" data-tip="Tumor-to-normal expression ratio (RNA-Seq TPM). Wide = tumor expression far exceeds normal tissue, ideal for therapeutic targeting. Narrow = expressed in normal tissues too.">T/N window</th>
               <th class="sortable" data-col="depmap" data-tip="DepMap CRISPR essentiality score. Negative values mean the gene is essential for cancer cell survival. More negative = stronger dependency = better drug target.">DepMap</th>
@@ -4663,13 +4663,22 @@ let STATE = {
   sortCol: 'abund', sortDir: -1,
   page: 1, pageSize: 50
 };
-// Row column indices (19 cols per row; cancer code appended at r[19])
+// Row column indices (20 cols per row; cancer code appended at r[20])
 const COL = {
   pep:0, gene:1, cls:2, psm:3, score:4, abund:5, qval:6,
   tumorExp:7, normalExp:8, depmap:9, homo:10, unique:11,
   hlas:12, bind:13, atlas:14, ensg:15, nuorf:16,
-  recurrence:17, totalSamples:18, code:19
+  recurrence:17, totalSamples:18, nSamples:19, code:20
 };
+/* Three counts that are easy to confuse — keep them straight (2026-12-23):
+     COL.psm          raw PSM count (n_psm). 163 PSMs is NOT 163 samples.
+     COL.nSamples     immunopeptidome raw files this peptide was detected in
+                      (= length of detailed_intensity). This is "how many
+                      samples", the number Frank's Dash app reports.
+     COL.totalSamples size of the WHOLE cancer cohort, identical on every row
+                      of a cancer — a denominator, not a per-peptide fact.
+   bind[4] is a per-ALLELE detected count; summing it across alleles counts the
+   same sample once per allele, so it is never a sample total. */
 const DETAIL_CACHE = {};  // {code: {pep: [addq, intens], ...}}
 
 /* ===== Dual-model immunogenicity: DeepImmuno + PRIME ======================
@@ -5672,9 +5681,11 @@ async function loadAll() {
   const rows = [];
   all.forEach(d => {
     d.rows.forEach(r => {
-      // Rows: 19 columns (with recurrence + totalSamples). Pad legacy rows if shorter.
-      while (r.length < 19) r.push(r.length === 14 ? [] : (r.length === 17 ? null : ''));
-      r.push(d.code);  // r[19] = cancer code
+      // Rows: 20 columns (… recurrence, totalSamples, nSamples). Pad legacy rows
+      // if shorter — a pre-2026-12-23 table has no nSamples, so slot 19 becomes
+      // null and the drawer falls back to the detail payload's intensity count.
+      while (r.length < 20) r.push(r.length === 14 ? [] : ((r.length === 17 || r.length === 19) ? null : ''));
+      r.push(d.code);  // r[20] = cancer code
       rows.push(r);
     });
   });
@@ -6273,12 +6284,15 @@ async function downloadAllForPeptide(row, code, btnEl) {
     zip.file(`${stem}/peptide.json`, JSON.stringify({
       cancer: code, peptide: pep, gene: row[COL.gene], ensg,
       class: cls, classLabel: CLASS_LABELS[cls] || cls,
-      psm: row[COL.psm], score: row[COL.score], abundance: row[COL.abund], qvalue: row[COL.qval],
+      psm: row[COL.psm],
+      nSamples: row[COL.nSamples] != null ? row[COL.nSamples] : intens.length,
+      score: row[COL.score],
+      abundanceMedian: row[COL.abund], qvalue: row[COL.qval],
       tumorExpression: row[COL.tumorExp], maxGtexNormal: row[COL.normalExp],
       depmap: row[COL.depmap], homogeneity: row[COL.homo],
       uniqueMapping: !!row[COL.unique], hlaLigandAtlas: row[COL.atlas],
       observedHlas: row[COL.hlas], recurrence: row[COL.recurrence],
-      totalSamples: row[COL.totalSamples], nuorfSubtype: row[COL.nuorf],
+      cohortPatients: row[COL.totalSamples], nuorfSubtype: row[COL.nuorf],
       extras: extra,
     }, null, 2));
 
@@ -8363,8 +8377,8 @@ function downloadCompareCsv() {
   const rows = COMPARE_CURRENT_ROWS;
   if (!rows || !rows.length) { _toast('No comparison rows to export', 'err'); return; }
   const headers = [
-    'peptide', 'cancer', 'gene', 'class', 'psm', 'recurrence',
-    'abund_rank', 'spectral_score', 'tumor_tpm', 'max_gtex_tpm', 'tumor_normal_ratio',
+    'peptide', 'cancer', 'gene', 'class', 'psm', 'n_samples', 'recurrence',
+    'abundance_median', 'spectral_score', 'tumor_tpm', 'max_gtex_tpm', 'tumor_normal_ratio',
     'depmap', 'homogeneity', 'unique_mapping', 'atlas_normal_tissues',
     'observed_hlas', 'ensg',
   ];
@@ -8373,7 +8387,8 @@ function downloadCompareCsv() {
     const ratio = (t != null && n != null && n > 0) ? (t / Math.max(n, 0.01)).toFixed(2) : '';
     return [
       r[COL.pep], r[COL.code], r[COL.gene], CLASS_LABELS[r[COL.cls]] || r[COL.cls],
-      r[COL.psm], r[COL.recurrence] != null ? (r[COL.recurrence] * 100).toFixed(1) + '%' : '',
+      r[COL.psm], r[COL.nSamples] != null ? r[COL.nSamples] : '',
+      r[COL.recurrence] != null ? (r[COL.recurrence] * 100).toFixed(1) + '%' : '',
       r[COL.abund], r[COL.score], t, n, ratio,
       r[COL.depmap], r[COL.homo], r[COL.unique] === 1 ? 'yes' : 'no',
       (r[COL.atlas] || []).join('; '),
@@ -8403,7 +8418,7 @@ function compileFilters() {
 // Single source of truth for whether a row passes the active filters. `ignoreClass`
 // lets the class chips compute faceted counts (each chip = rows that class would yield).
 function rowPasses(r, F, ignoreClass) {
-  // r schema at COL.* — cancer code at COL.code (19)
+  // r schema at COL.* — cancer code at COL.code (20)
   if (F.cancer && r[COL.code] !== F.cancer) return false;
   if (STATE.inhouseOnly && !window.IV_INHOUSE[r[COL.code]]) return false;
   if (!ignoreClass && F.classFilter.size && !F.classFilter.has(r[COL.cls])) return false;
@@ -8540,9 +8555,9 @@ function renderRows(rows) {
     // never mix a raw count into this %-valued column.
     const recVal = r[COL.recurrence] != null ? (r[COL.recurrence]*100).toFixed(0)+'%' : '—';
     const recTip = r[COL.recurrence] != null
-      ? `Detected in ${(r[COL.recurrence]*100).toFixed(0)}% of ${r[COL.totalSamples]||'?'} patients with this cancer`
+      ? `Detected in ${(r[COL.recurrence]*100).toFixed(0)}% of the ${r[COL.totalSamples]||'?'}-patient ${r[COL.code]} cohort`
       : 'No recurrence data for this cohort';
-    const abundTip = `Abundance rank ${(abund).toFixed(3)} — ${abund > 0.9 ? 'top 10% most abundant' : abund > 0.7 ? 'high abundance' : abund > 0.4 ? 'moderate abundance' : 'lower abundance'} in ${r[COL.code]} immunopeptidome`;
+    const abundTip = `Median per-sample abundance ${(abund).toFixed(3)} — ${abund > 0.9 ? 'top 10% most abundant' : abund > 0.7 ? 'high abundance' : abund > 0.4 ? 'moderate abundance' : 'lower abundance'} in ${r[COL.code]} immunopeptidome`;
     const scoreTip = r[COL.score] ? `Spectral score ${r[COL.score]} — higher = more confident MS/MS identification` : '';
     const windowTip = r[COL.tumorExp] != null && r[COL.normalExp] != null
       ? `Tumor: ${r[COL.tumorExp].toFixed(1)} TPM, Normal: ${r[COL.normalExp].toFixed(1)} TPM — ${(r[COL.tumorExp]/Math.max(r[COL.normalExp],0.01)).toFixed(1)}× ratio`
@@ -8949,8 +8964,9 @@ async function openCompareModal() {
         ${attr('Mutation', mutLine, {html:true})}
         ${attr('Pathogen', pathLine, {html:true})}
         ${attr('PSMs', r => r[COL.psm], {d:0})}
+        ${attr('Samples', r => r[COL.nSamples], {d:0})}
         ${attr('Recurrence', r => r[COL.recurrence] != null ? (r[COL.recurrence]*100).toFixed(0)+'%' : '—', {html:true})}
-        ${attr('Abund. rank', r => r[COL.abund], {d:3})}
+        ${attr('Abund. (median)', r => r[COL.abund], {d:3})}
         ${attr('Spectral score', r => r[COL.score], {d:1})}
         ${attr('Tumor RNA (TPM)', r => r[COL.tumorExp], {d:1})}
         ${attr('Max GTEx normal', r => r[COL.normalExp], {d:1})}
@@ -9110,6 +9126,10 @@ async function openDrawer(r, opts) {
   const pepDetail = detail[pep] || [];
   const addq = pepDetail[0] || [];
   const intens = pepDetail[1] || [];
+  // How many immunopeptidome raw files this peptide was actually detected in.
+  // The row carries it (COL.nSamples); `intens.length` is the same number from
+  // the detail payload and covers a table built before nSamples existed.
+  const nSamples = r[COL.nSamples] ?? intens.length;
   const extra = pepDetail[2] || {};
   const mutations = Array.isArray(extra.mutations) ? extra.mutations : [];
   const pathogen  = extra.pathogen || null;
@@ -9427,10 +9447,11 @@ async function openDrawer(r, opts) {
 
     <div class="pill-row">
       <span class="pill-mini"><b>${pep.length}</b> aa</span>
-      <span class="pill-mini"><b>${r[COL.psm]}</b> PSMs</span>
-      <span class="pill-mini"><b>${(r[COL.abund]||0).toFixed(3)}</b> abund.</span>
-      ${r[COL.recurrence] != null ? `<span class="pill-mini"><b>${(r[COL.recurrence]*100).toFixed(0)}%</b> recurrence</span>` : ''}
-      ${r[COL.totalSamples] ? `<span class="pill-mini"><b>${r[COL.totalSamples]}</b> patients</span>` : ''}
+      <span class="pill-mini" title="Peptide-spectrum matches — how many MS/MS spectra were assigned to this peptide in total. A single sample can contribute many PSMs, so this is NOT a sample count."><b>${r[COL.psm]}</b> PSMs</span>
+      <span class="pill-mini" title="Immunopeptidome raw files in which this peptide was detected."><b>${nSamples}</b> sample${nSamples === 1 ? '' : 's'}</span>
+      <span class="pill-mini" title="Median of this peptide's per-sample relative intensity across the ${nSamples} sample${nSamples === 1 ? '' : 's'} that detected it."><b>${(r[COL.abund]||0).toFixed(3)}</b> abund. (median)</span>
+      ${r[COL.recurrence] != null ? `<span class="pill-mini" title="Fraction of this cancer's cohort in which the peptide was detected."><b>${(r[COL.recurrence]*100).toFixed(0)}%</b> recurrence</span>` : ''}
+      ${r[COL.totalSamples] ? `<span class="pill-mini" title="Size of the whole ${code} cohort — the denominator behind recurrence. It is the same on every ${code} peptide and says nothing about this one.">cohort <b>${r[COL.totalSamples]}</b></span>` : ''}
       ${uniqBadge}
       ${nuorfBadge}
     </div>
@@ -9438,10 +9459,10 @@ async function openDrawer(r, opts) {
     ${mutationBlock}
     ${pathogenBlock}
 
-    <div class="section-title" data-tip="Quantitative scores for this peptide's MS presentation quality. Abundance rank = how prominently this peptide is presented relative to others. Spectral score = confidence of MS/MS identification. Homogeneity = whether the source gene is uniformly expressed across tumor cells (from single-cell RNA). DepMap = gene essentiality (negative = cancer depends on this gene).">Presentation metrics</div>
-    <div class="section-subtitle">Four at-a-glance scores: relative abundance, MS/MS identification confidence, single-cell expression homogeneity, and DepMap tumor-dependency.</div>
+    <div class="section-title" data-tip="Quantitative scores for this peptide's MS presentation quality. Abundance = the median of this peptide&#39;s per-sample relative intensity, i.e. how prominently it is presented relative to other peptides in the samples that detected it. Spectral score = confidence of MS/MS identification. Homogeneity = whether the source gene is uniformly expressed across tumor cells (from single-cell RNA). DepMap = gene essentiality (negative = cancer depends on this gene).">Presentation metrics</div>
+    <div class="section-subtitle">Four at-a-glance scores: median per-sample abundance, MS/MS identification confidence, single-cell expression homogeneity, and DepMap tumor-dependency.</div>
     <div class="bars">
-      <div class="gbar"><div class="lbl">Abundance rank</div><div class="track"><div class="fill" style="width:${abund.toFixed(0)}%"></div></div><div class="v">${(r[COL.abund]||0).toFixed(3)}</div></div>
+      <div class="gbar"><div class="lbl">Abundance (median)</div><div class="track"><div class="fill" style="width:${abund.toFixed(0)}%"></div></div><div class="v">${(r[COL.abund]||0).toFixed(3)}</div></div>
       <div class="gbar"><div class="lbl">Spectral score</div><div class="track"><div class="fill" style="width:${scoreW}%"></div></div><div class="v">${r[COL.score]||'—'}</div></div>
       <div class="gbar"><div class="lbl">Homogeneity (scRNA)</div><div class="track"><div class="fill" style="width:${((r[COL.homo]||0)*100).toFixed(0)}%"></div></div><div class="v">${r[COL.homo]!=null ? r[COL.homo].toFixed(2) : '—'}</div></div>
       <div class="gbar"><div class="lbl">DepMap essentiality</div><div class="track"><div class="fill fill-dep" style="width:${Math.max(0, Math.min(100, (-(r[COL.depmap]||0))*50+50)).toFixed(0)}%"></div></div><div class="v">${r[COL.depmap]!=null ? r[COL.depmap].toFixed(2) : '—'}</div></div>
@@ -9590,7 +9611,7 @@ async function openDrawer(r, opts) {
 
     <!-- ============ DATA TABLES (moved below the plots, May 2026) ============ -->
     ${intensBlock ? `
-    <div class="section-title" data-tip="Raw mass spectrometry signal intensity for this peptide across individual immunopeptidome samples. Higher intensity = more copies of this peptide are being presented on the tumor cell surface in that sample. Consistent detection across multiple samples supports the peptide as a shared (not private) target.">Per-sample MS intensity (top ${Math.min(intens.length,10)})</div>
+    <div class="section-title" data-tip="Raw mass spectrometry signal intensity for this peptide across individual immunopeptidome samples. Higher intensity = more copies of this peptide are being presented on the tumor cell surface in that sample. Consistent detection across multiple samples supports the peptide as a shared (not private) target.">Per-sample MS intensity (top ${Math.min(intens.length,10)} of ${intens.length})</div>
     <div class="section-subtitle">Normalized MS intensity in the individual patient samples that detected this peptide — consistent high bars across samples indicate a shared, robustly presented target.</div>
     ${intensBlock}` : ''}
 
@@ -9626,12 +9647,16 @@ async function openDrawer(r, opts) {
         const allBinders = [...sbAlleles, ...wbAlleles];
         const covSB = sbAlleles.length ? 1 - sbAlleles.reduce((p, b) => p * (1 - (hlaFreq(b[0]) || 0)), 1) : 0;
         const covAll = allBinders.length ? 1 - allBinders.reduce((p, b) => p * (1 - (hlaFreq(b[0]) || 0)), 1) : 0;
-        const totalDetected = bind.reduce((s, b) => s + (b[4] || 0), 0);
+        // Sample count comes from nSamples, NOT from summing the per-allele
+        // detected counts in bind[4]. That sum double-counts: one sample that
+        // presents the peptide on 3 alleles was contributing 3. COAD SLMEQIPHL
+        // read "6 samples" (2+2+2) where the real figure is 15.
+        //  (Frank, 2026-12-23)
         return `<div class="section-title" data-tip="Estimates what percentage of the US population could be targeted through this peptide, based on how common the presenting HLA alleles are. Higher coverage = more patients who could benefit from a therapy targeting this peptide.">Population coverage estimate</div>
     <div style="background:var(--bg-3);border:1px solid var(--border);border-radius:8px;padding:12px 14px;font-size: 14px;color:var(--text-1);line-height:1.6;">
       <b style="color:var(--accent-cyan)">${(covAll * 100).toFixed(1)}%</b> of the US population carries at least one presenting allele (strong + weak binders).`
           + (sbAlleles.length ? ` <b style="color:var(--accent-lime)">${(covSB * 100).toFixed(1)}%</b> carry a strong-binding allele.` : '')
-          + `<br>Detected across <b style="color:var(--text-0)">${totalDetected}</b> immunopeptidome sample(s) total.
+          + `<br>Detected in <b style="color:var(--text-0)">${nSamples}</b> immunopeptidome sample${nSamples === 1 ? '' : 's'} (${r[COL.psm]} PSM${r[COL.psm] === 1 ? '' : 's'}).
     </div>`;
       })() : ''}
 
@@ -9689,9 +9714,18 @@ function windowInterp(tumor, normal) {
 function interp(r) {
   const bits = [];
   const psm = r[COL.psm], cls = r[COL.cls];
-  if (psm >= 10) bits.push(`Recurrent across ${psm} immunopeptidome samples — shared target candidate.`);
-  else if (psm >= 3) bits.push(`Detected in ${psm} samples — moderate recurrence.`);
-  else bits.push(`Detected in ${psm} sample(s) — private candidate.`);
+  // Recurrence is judged on SAMPLES, not PSMs. These two sentences used to read
+  // the PSM count as a sample count ("Recurrent across 163 immunopeptidome
+  // samples" for a peptide seen in 15 raw files), which overstated every row
+  // whose peptide was repeatedly sequenced in the same sample. (Frank, 2026-12-23)
+  // nSamples is absent only on a table built before 2026-12-23; the clause is
+  // then dropped rather than silently falling back to the PSM count.
+  const nSamp = r[COL.nSamples];
+  const psmTxt = `${psm} PSM${psm === 1 ? '' : 's'}`;
+  if (nSamp == null) bits.push(`Detected with ${psmTxt}.`);
+  else if (nSamp >= 10) bits.push(`Recurrent across ${nSamp} immunopeptidome samples (${psmTxt}) — shared target candidate.`);
+  else if (nSamp >= 3) bits.push(`Detected in ${nSamp} immunopeptidome samples (${psmTxt}) — moderate recurrence.`);
+  else bits.push(`Detected in ${nSamp} immunopeptidome sample${nSamp === 1 ? '' : 's'} (${psmTxt}) — private candidate.`);
   const ratio = r[COL.tumorExp] && r[COL.normalExp] ? r[COL.tumorExp]/Math.max(r[COL.normalExp],0.01) : 0;
   if (ratio > 10) bits.push(`Tumor expression >${ratio.toFixed(0)}× highest normal tissue — wide therapeutic window.`);
   else if (ratio > 3) bits.push(`Tumor/normal ratio ${ratio.toFixed(1)}× — moderate window.`);
@@ -9759,7 +9793,7 @@ function updateCsvLink(filt) {
   // Build a data URI CSV of the currently filtered rows (with all integrated columns)
   const header = [
     'cancer','peptide','length','gene','ensg','class','nuorf_subtype',
-    'psm','score','abund_rank','qval','recurrence','total_patients',
+    'psm','n_samples','score','abundance_median','qval','recurrence','cohort_patients',
     'tumor_expr','max_gtex','t_n_ratio','depmap','homogeneity','unique','safe',
     'hlas','binding_detail','normal_tissues'
   ];
@@ -9775,7 +9809,8 @@ function updateCsvLink(filt) {
     return [
       r[COL.code], r[COL.pep], r[COL.pep].length, r[COL.gene]||'', r[COL.ensg]||'',
       r[COL.cls], r[COL.nuorf]||'',
-      r[COL.psm], r[COL.score]||'', r[COL.abund]||'', r[COL.qval]||'',
+      r[COL.psm], r[COL.nSamples]!=null ? r[COL.nSamples] : '',
+      r[COL.score]||'', r[COL.abund]||'', r[COL.qval]||'',
       r[COL.recurrence]!=null ? r[COL.recurrence] : '', r[COL.totalSamples]||'',
       tExp||'', nExp||'', ratio,
       r[COL.depmap]!=null?r[COL.depmap]:'', r[COL.homo]!=null?r[COL.homo]:'',

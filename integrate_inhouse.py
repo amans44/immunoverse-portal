@@ -287,7 +287,14 @@ def process_inhouse(source_dir: Path, code: str, name: str, group: str):
             cls = (r.get('typ') or '').strip() or 'self_gene'
             psm = I.safe_int(r.get('n_psm'))
             score = I.safe_float(r.get('highest_score'))
-            abund = I.safe_float(r.get('relative_abundance')) or 0
+            # Same abundance definition as the public atlas: the MEDIAN of the
+            # per-sample `detailed_intensity` values, not `relative_abundance`.
+            # See integrate_data.median_intensity.
+            intens = I.parse_detailed_intensity(r.get('detailed_intensity', ''))
+            n_samples = len(intens)
+            abund = I.median_intensity(intens)
+            if abund is None:
+                abund = I.safe_float(r.get('relative_abundance')) or 0
             qval = I.safe_float(r.get('best_pep'))
             # No precomputed `recurrence` column in-house -> derive it as
             # (#samples detected in) / (cohort patients). Without this the frontend
@@ -349,10 +356,8 @@ def process_inhouse(source_dir: Path, code: str, name: str, group: str):
                                          round(I.safe_float(entry[2]) or 0, 1),
                                          str(entry[3]) if entry[3] else ''])
 
-            intens_raw = I.safe_eval(r.get('detailed_intensity', ''))
-            intens = [round(I.safe_float(v), 4) for v in intens_raw
-                      if isinstance(intens_raw, (list, tuple)) and I.safe_float(v) is not None] \
-                     if isinstance(intens_raw, (list, tuple)) else []
+            # `intens` (detailed_intensity) was parsed above, where the abundance
+            # median is computed from it.
 
             extra = {}
             src_raw = r.get('source', '') or ''
@@ -437,7 +442,8 @@ def process_inhouse(source_dir: Path, code: str, name: str, group: str):
                 round(dep, 3) if dep is not None else None,
                 homo, uniq, hlas, bind, atlas, ensg, nuorf_type,
                 round(recurrence, 4) if recurrence is not None else None,
-                total_patients,
+                total_patients,   # 18: totalSamples (cohort size)
+                n_samples,        # 19: nSamples (raw files this peptide was seen in)
             ])
             class_count[cls] = class_count.get(cls, 0) + 1
             for g in (gene.split('/') if gene else []):
@@ -454,7 +460,8 @@ def process_inhouse(source_dir: Path, code: str, name: str, group: str):
         'inhouse': True,   # frontend flag: no-prefix assets + private signed-URL base
         'cols': ['pep', 'gene', 'class', 'psm', 'score', 'abund', 'qval',
                  'tumorExp', 'normalExp', 'depmap', 'homo', 'unique', 'hlas',
-                 'bind', 'atlas', 'ensg', 'nuorf', 'recurrence', 'totalSamples'],
+                 'bind', 'atlas', 'ensg', 'nuorf', 'recurrence', 'totalSamples',
+                 'nSamples'],
         'rows': rows,
     }
     return out, detail
