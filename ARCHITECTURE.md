@@ -866,6 +866,45 @@ a `.png`.
 
 ## Change log
 
+### 2026-12-23d (in-house) — the 7 private cohorts rebuilt onto the new numbers
+
+The last place still serving the old abundance. The in-house cohorts load at
+runtime from the private bucket, so no repo commit or GitHub Action ever touched
+them: they were 19-column with `nSamples = null` and `relative_abundance` sitting
+in `abund` under a pill now labelled "(median)". Nothing was broken — `loadAll()`
+pads them and `interp()` drops the recurrence claim — but the number was wrong.
+`integrate_inhouse.py` had carried the fix since earlier that day; it had simply
+never been re-run. Done with Aman's explicit go-ahead (see the in-house hard rule
+in the section above).
+
+**Method — the four things that made it safe, for whoever does this next:**
+1. Regenerate from the **bucket's own** `final_enhanced.txt` + `*metadata.txt`,
+   pulled into a scratch tree. Never from the local `in-house/` folders, which may
+   have drifted from what is actually hosted.
+2. Read `name` and `group` programmatically out of each live `{CODE}.js` and pass
+   them straight back in — never retype them. One cohort's display name contains a
+   non-ASCII dash that a Windows console mangles; retyping would have silently
+   corrupted its title.
+3. **The bucket has versioning DISABLED**, so an overwrite cannot be undone. Copy
+   the current `{CODE}.js` / `{CODE}_detail.js` somewhere durable **outside this
+   repo** first — the repo is public and that is private data.
+4. Upload ONLY the two `.js` files per folder, with
+   `--content-type=application/javascript` to match what is there, and **do not
+   redeploy auth-service**. `final_enhanced.txt`, metadata, `assets/` and the
+   gene/TPM tables are untouched. Confirm `PORTAL_PRIVATE_BACKEND=gcs` and
+   `PORTAL_PRIVATE_GCS_BUCKET` afterwards regardless, so the 2026-06-18 env-wipe
+   regression cannot recur unnoticed.
+
+**Diffed before uploading, and this is the check worth repeating:** the peptide
+set, every cohort's row count and every `totalSamples` are unchanged, and **every
+column except abundance and the new `nSamples` is byte-identical** — 0 unexpected
+differences across the whole in-house corpus. Roughly four fifths of abundances
+moved; extended panels went from ~71% duplicated or unsorted to 0.
+
+**Verified live:** all 7 cohorts load at 20 columns with no null `nSamples`, the
+drawer reports a sample count and a median abundance for them exactly as it does
+for the public cancers, and the console is clean.
+
 ### 2026-12-23c (mirrors) — /reviewers/ and /demo/ brought onto the new numbers
 
 Both mirrors carry their own `data_js/`, `data/` and `index.html`, so neither the
