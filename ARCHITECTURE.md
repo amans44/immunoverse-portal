@@ -74,7 +74,7 @@ and conflating them produced all four of Frank's 2026-12-23 corrections:
 |---|---|---|
 | `psm` (3) | MS/MS spectra assigned to the peptide. One sample can give many. | `n_psm` |
 | `nSamples` (19) | Immunopeptidome **raw files** it was detected in. This is "how many samples". | `len(detailed_intensity)` |
-| `totalSamples` (18) | Size of the whole cancer cohort — a denominator, identical on every row of a cancer. | metadata `biology`, phase-2 rows excluded |
+| `totalSamples` (18) | Size of the whole cancer cohort — a denominator, identical on every row of a cancer. Counts **conditions, not patients** (see below). | metadata `biology`, minus phase-2 AND `special_note=excluded` rows |
 
 The raw `samples` column is a fourth thing again: *biological conditions*, always
 `<=` `detailed_intensity` (equal on 12,203 of 26,546 rows). COAD `SLMEQIPHL` has
@@ -866,6 +866,102 @@ a `.png`.
 
 ## Change log
 
+### 2026-12-24 (investigation) — the cohort denominator, `best_pep`, and the coverage table
+
+Three questions we had been holding for Frank. Two turned out to be answerable
+from evidence already on this machine, and the third turned out to be a real bug
+in a different place from where we were looking.
+
+**1. COAD/KIRC cohort size — SOLVED, and it was our omission.** The upstream rule
+is `recurrence = round(len(samples) / N, 2)` where N counts distinct metadata
+`biology` labels after dropping `phase2_` studies **and** rows whose
+`special_note` column reads `excluded`. `load_metadata()` dropped the first and
+had never read the second; nothing in the repo had. Adding `is_excluded_row()`
+takes the agreement between our cohort size and the upstream recurrence column
+from 19/21 cancers to **21/21**, and `check_cohort_size()` now warns for none.
+- **COAD 35 -> 9, KIRC 18 -> 17.** No other cancer moves.
+- Knock-on, and the reason this mattered beyond one pill: the per-HLA "n / N"
+  denominators use the same count. **52 of COAD's 60 alleles were inflated** and
+  30 alleles existed only in excluded samples (A\*02:01 13 -> 3, A\*24:02 16 -> 2).
+  KIRC's per-HLA numbers are unaffected because its one dropped sample has an
+  empty HLA field.
+- **`biology` counts CONDITIONS, not patients.** COAD's 9 counts `HCT 116` and
+  `HCT 116 5AZA` separately (one cell line, two conditions); KIRC counts
+  `p104_primary` and `p104_metastasis` separately (one patient). There is no
+  patient-ID column anywhere in the metadata, so a true per-patient recurrence
+  is not computable from what upstream sends. The UI label should say "samples",
+  not "patients" — **still to do, pending Frank's preference.**
+- The filter is per-ROW, not per-study. `PXD023805_JPST001069_faims` has 16 of
+  its 17 biologies excluded but keeps `172T_KRAS_G12V`, present in 81 COAD rows.
+  A comment in `check_cohort_size()` asserting that study was absent was false
+  and is corrected.
+
+**2. `best_pep` is a posterior error probability — our `qvalue` export is wrong.**
+Settled from Frank's published pipeline, `frankligy/NeoVerse`,
+`pan_cancer/neoverse_pan/post_maxquant.py`: `df['PEP'].fillna(1)` then
+`min(...)`. So it is the lowest MaxQuant PEP across a peptide's accepted scans.
+Reproduced locally 640/640 against the in-house OS scan table, and the public
+tables settle it independently: **`best_pep` ranges up to 7087.95, with 82 rows
+above 1.0**, which no q-value can be. 84.7% of rows exceed 0.01 despite having
+passed FDR control, because the real q-values (`mokapot q-value`, and a
+cumulative decoy fraction) stay upstream and never reach us.
+- **Rename NOT yet done** — it is export-only (`peptide.json` + the filtered CSV),
+  nothing on screen reads it, and the rename should land with the caveat that
+  `best_pep == 1.0` (1,057 rows) means "no MaxQuant PEP, Tesorai-only ID" rather
+  than a bad identification, or users will discard good hits.
+
+**3. Population coverage — the formula is fine; the frequency table is not.**
+`1 - prod(1 - f)` over the presenting alleles, flat across loci. The statistical
+objections are real but tiny: within-locus independence costs a mean of 0.15 pp
+(p95 1.09, max 6.74) and in the *conservative* direction, and cross-locus linkage
+equilibrium is the same assumption IEDB itself makes (Bui et al. 2006 measure it
+at under 3 pp). Correcting the form moves COAD `SLMEQIPHL` by 0.1 pp.
+
+The actual defect is `hlaFreq()` returning null for any allele outside an
+88-entry hand-pasted table, which the call site coerced to 0:
+- **6,537 of 43,747 (peptide, allele) cells (14.94%) had no frequency.**
+- **5,183 of 23,756 peptides (21.8%) silently lost a presenting allele.**
+- **1,492 peptides (6.3%) lost every allele and printed a flat "0.0% of the US
+  population carries at least one presenting allele"** for a peptide that had
+  been empirically eluted. That is not an approximation, it is a false statement.
+- Worst offenders are not rare alleles: C\*03:04 (743 cells), C\*02:02 (721),
+  B\*13:02 (586). Missing rate by locus: A 1.0%, B 6.2%, **C 10.5%**.
+
+**Shipped now:** the coverage line states what it is missing instead of hiding
+it. Three states — complete (unchanged), *"Partial estimate. N of M presenting
+alleles (…) have no US frequency on file … the true coverage is higher"* with
+the percentage marked *(at least)*, and *"No estimate available"* with no
+percentage at all. Verified in a browser: 18,323 complete / 3,941 partial /
+1,492 no-estimate, and **0 peptides still printing a false 0.0%** (down from
+1,492). The bias is one-directional, so the figure shown is always a floor.
+- A stored frequency of exactly `0` is now treated as "no usable number" inside
+  the coverage block only. The CSV holds values like `9.36e-06` that the
+  hand-paste truncated to `0.0000`, so 14 alleles (A\*02:12, B\*08:02,
+  C\*16:01 …) across 382 peptides are indistinguishable from missing ones; 50 of
+  those were the residual false zeros. `hlaFreq()` still returns 0 so the HLA
+  table can display it.
+
+**Deliberately NOT done, needs Frank.** Extending the frequency table. The HLA-C
+rows look wrong on their own terms: only 11 C alleles are listed, implying a C
+allele-frequency mass of **0.236** against 0.94 for A — yet everyone carries two
+C alleles just as they carry two A alleles. C\*07:01 is stored at 0.0735 (implied
+allele frequency 0.0375) when it is among the commonest C alleles worldwide.
+Widening the table would raise a headline number on thousands of peptides
+(`SLMEQIPHL` 46.4% -> ~57%), so it must not ship on our guess. `C*16:01` is also
+present in `HLA_FREQ` but absent from the source CSV entirely. **Ask Frank which
+AFND populations and release `US_HLA_frequency.csv` aggregates, and whether the
+C column was computed over a subset typed at C.**
+
+**Also worth fixing eventually:** `integrate_data.py` downloads
+`US_HLA_frequency.csv` and never parses it. The real table is a frozen hand-paste
+living in `index.html`, `demo/index.html` and `reviewers/index.html`, kept in
+sync by hand, so upstream corrections cannot propagate.
+
+**Mirrors NOT updated.** `/reviewers/` and `/demo/` still carry the old silent-zero
+behaviour. Per the standing rule, `/reviewers/` is not touched without an explicit
+request.
+
+
 ### 2026-12-23d (in-house) — the 7 private cohorts rebuilt onto the new numbers
 
 The last place still serving the old abundance. The in-house cohorts load at
@@ -962,24 +1058,29 @@ still duplicated or unsorted, no allele lost.
   `data-col="psm"` is a legacy *name* that `cmap` maps to index 17 — not a bug.
 - `HLA_FREQ` holds carrier (phenotype) frequencies, e.g. A\*02:01 = 0.4041, which
   is what `1 - prod(1 - f)` and the label "carries at least one" require.
+  **Confirmed 2026-12-24** from the per-locus sums: A sums to 1.7801 and B to
+  1.5578 over the listed alleles, impossible for gene frequencies (which sum to
+  <= 1 per locus). But "the right *kind* of number" turned out not to mean "a
+  complete table" — see the 2026-12-24 entry.
 - The chatbot shell narrates no per-peptide numbers.
 
-**Flagged, deliberately NOT changed — two judgement calls for Frank:**
-1. `best_pep` is exported as `qval` / `qvalue`. In MS output "PEP" is a posterior
-   error probability, which is not a q-value. Only ever surfaced in the two
-   exports, never on screen. Renaming it is a guess about Frank's pipeline, so
-   ask first.
-2. Population coverage multiplies carrier frequencies as if alleles were
-   independent, which over-counts across loci (two A alleles compete for two
-   slots). Standard approximation and labelled "estimate"; left alone.
+**Both judgement calls RESOLVED 2026-12-24 — see that entry.** `best_pep` is a
+MaxQuant posterior error probability (proved from Frank's own published code, so
+the `qvalue` export is simply wrong), and the coverage formula's statistics are
+fine while its *inputs* are not. One correction to what this document used to
+say: it claimed the independence assumption "over-counts across loci (two A
+alleles compete for two slots)". **That has the sign backwards.** Competing for
+two slots makes alleles at one locus *negatively* associated, and the union of
+negatively associated events is *larger* than the independence product predicts,
+so the portal's figure comes out too LOW, not too high. Measured: mean 0.15 pp,
+p95 1.09 pp, max 6.74 pp, all in the conservative direction.
 
-**Hard evidence for the open COAD/KIRC cohort question.** Now that the pill row
-shows recurrence and cohort size side by side, the contradiction is on screen:
-**814 of 3,101 COAD rows and 171 of 620 KIRC rows carry a recurrence percentage
-that no whole number of samples can produce against the displayed cohort size**
-(e.g. COAD 0.22 x 35 = 7.7; it is 2/9 against the implied cohort of 9). Every
-other cancer is reachable on every row. Give Frank these counts when asking for
-the searched-sample list.
+**The COAD/KIRC cohort question — RESOLVED 2026-12-24, see that entry.** The
+counts recorded here (814 of 3,101 COAD rows, 171 of 620 KIRC) came from a
+*weak* test — "does any integer k give round(k/N,2) == recurrence". Constraining
+k to the observed `len(samples)`, **every** COAD row is inconsistent with 35; the
+rows that appeared to pass did so by coincidence (0.11 is both 1/9 and
+round(4/35, 2)). Do not quote 814 as the size of the problem.
 
 ### 2026-12-23 (Frank's four SLMEQIPHL corrections) — ⚠ CODE ONLY; THE DATA REBUILD HAS NOT SHIPPED
 

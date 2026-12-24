@@ -8,7 +8,11 @@ Data sources (live from the shared Dropbox folder — downloaded automatically):
                                    PRIME %rank) per peptide-HLA pair; primary source
   - all_deepimmuno_immunogenicity.txt — DeepImmuno-only predictions; the legacy
                                    fallback used when the combined table is absent
-  - US_HLA_frequency.csv         — US population HLA allele frequencies
+  - US_HLA_frequency.csv         — US population HLA CARRIER (phenotype)
+                                   frequencies, not allele frequencies. NOTE: this
+                                   script downloads it but never parses it; the
+                                   portal carries a frozen hand-pasted copy in
+                                   index.html, so upstream fixes do not propagate.
 
 On every run this script checks the local cache (default: ~24h). If the cache is
 missing or stale, it re-downloads the Dropbox folder as a ZIP and extracts it.
@@ -496,6 +500,33 @@ def is_phase2_row(row):
     return False
 
 
+def is_excluded_row(row):
+    """True when a metadata row was dropped from the upstream search.
+
+    `{CANCER}_metadata.txt` carries a `special_note` column, and upstream marks
+    deliberately-dropped runs with the literal value `excluded` (TMT runs and
+    FAIMS duplicates, going by the sample names). Like `phase2_` rows these
+    never appear in `{CANCER}_final_enhanced.txt`, so counting them inflates a
+    denominator whose numerator can never grow to match.
+
+    Missing this column was the whole COAD/KIRC discrepancy (2026-12-24). With
+    only the phase-2 filter, COAD's cohort came out as 35 and KIRC's as 18,
+    and `round(len(samples)/N, 2)` then disagreed with the upstream
+    `recurrence` column on EVERY COAD row — the handful that appeared to pass
+    did so by coincidence (0.11 is both 1/9 and round(4/35, 2)). Dropping
+    `excluded` as well gives COAD 9 and KIRC 17, and the recurrence column then
+    reproduces exactly on all 26,546 rows of all 21 cancers. The other 19
+    cancers are unaffected: they either have no excluded rows, or (BRCA) their
+    excluded biologies also occur un-excluded, which is why no warning ever
+    fired there.
+
+    Note this is per-ROW, not per-study: PXD023805_JPST001069_faims has 16 of
+    its 17 biologies excluded but keeps `172T_KRAS_G12V`, which really does
+    appear in 81 COAD peptide rows.
+    """
+    return str(row.get('special_note') or '').strip().lower() == 'excluded'
+
+
 def implied_cohort_size(enhanced_file, limit=400):
     """Recover the patient count behind the upstream `recurrence` column.
 
@@ -532,11 +563,21 @@ def check_cohort_size(code, enhanced_file, total_patients):
     """Warn when our cohort disagrees with the one upstream `recurrence` used.
 
     A mismatch means metadata.txt still lists samples whose peptides were never
-    searched (beyond the `phase2_` batches we already drop), so this cancer's
-    per-HLA "n / N" denominators are inflated. Known offenders as of 2026-12-15:
-    COAD (35 vs 9 — studies PXD028309 and PXD023805_JPST001069_faims are absent
-    from the enhanced table) and KIRC (18 vs 17). Deliberately a warning, not a
-    hard failure: the daily rebuild must keep shipping the other 19 cancers.
+    searched (beyond the `phase2_` and `special_note=excluded` rows we already
+    drop), so this cancer's per-HLA "n / N" denominators are inflated.
+
+    As of 2026-12-24 this should fire for NO cancer. The two long-standing
+    offenders, COAD (35 vs 9) and KIRC (18 vs 17), were resolved by also
+    dropping `special_note=excluded` rows — see `is_excluded_row`.
+
+    Correcting an earlier note here: it is NOT true that studies PXD028309 and
+    PXD023805_JPST001069_faims are simply absent from the enhanced table.
+    PXD028309 is (all 10 of its biologies are excluded), but PXD023805 keeps
+    `172T_KRAS_G12V`, which appears in 81 COAD peptide rows. The filter is
+    per-row on `special_note`, never per-study.
+
+    Deliberately a warning, not a hard failure: the daily rebuild must keep
+    shipping every cancer even if upstream changes its exclusion marking.
     """
     implied = implied_cohort_size(enhanced_file)
     if implied is None:
@@ -552,13 +593,17 @@ def load_metadata(filepath):
     """Load metadata.txt to get per-patient HLA types.
     Returns: {sample_name: set_of_hla_alleles}, total_unique_patients, per_hla_patient_count
 
-    Phase-2 rows are skipped entirely (see `is_phase2_row`), so the cohort here
-    matches the one Frank's upstream `recurrence` column is computed over.
+    Phase-2 rows (see `is_phase2_row`) and `special_note=excluded` rows (see
+    `is_excluded_row`) are both skipped entirely, so the cohort here matches the
+    one Frank's upstream `recurrence` column is computed over. Both filters are
+    required: with phase-2 alone, COAD and KIRC disagreed with `recurrence` on
+    every row.
     """
     sample_hlas = {}
     patient_hlas = defaultdict(set)  # patient -> set of alleles
     patients = set()
     skipped_phase2 = 0
+    skipped_excluded = 0
 
     with open(filepath, 'r') as f:
         reader = csv.DictReader(f, delimiter='\t')
@@ -570,6 +615,9 @@ def load_metadata(filepath):
                 continue
             if is_phase2_row(row):
                 skipped_phase2 += 1
+                continue
+            if is_excluded_row(row):
+                skipped_excluded += 1
                 continue
             patients.add(biology or sample)
             alleles = set()
@@ -591,6 +639,8 @@ def load_metadata(filepath):
 
     if skipped_phase2:
         print(f'    skipped {skipped_phase2} phase2_ metadata rows (no peptide data yet)')
+    if skipped_excluded:
+        print(f'    skipped {skipped_excluded} special_note=excluded metadata rows (dropped upstream)')
 
     return sample_hlas, len(patients), dict(hla_patient_count)
 

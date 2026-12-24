@@ -4455,7 +4455,16 @@ a.dl-locked .sz { color: #fbbf24; }
 
 <script>
 // ============ DATA / STATE ============
-// US HLA allele frequency lookup (source: genome.med.nyu.edu/public/yarmarkovichlab/ImmunoVerse/database/US_HLA_frequency.csv)
+// US HLA CARRIER (phenotype) frequency lookup, NOT allele/gene frequency -- verified
+// 2026-12-24 from the per-locus sums: A sums to 1.7801 and B to 1.5578 over the
+// listed alleles, which is impossible for gene frequencies (those sum to <=1 per
+// locus) and is the expected shape for phenotype frequencies. A*02:01 = 0.4041
+// back-converts under Hardy-Weinberg to an allele frequency of 0.228, matching
+// published US values (~0.23-0.27). So `1 - prod(1 - f)` and the "carries at
+// least one" wording are the right pairing -- do not 'fix' this to 2f - f^2.
+// INCOMPLETE: only 88 alleles, and just 11 at HLA-C (implied C allele mass 0.236
+// vs 0.94 for A). See the coverage block for what that costs.
+// (source: genome.med.nyu.edu/public/yarmarkovichlab/ImmunoVerse/database/US_HLA_frequency.csv)
 // Cancer code -> full name lookup (for tooltips)
 const CANCER_NAMES = {
   AML:'Acute Myeloid Leukemia',BLCA:'Bladder Cancer (Urothelial Carcinoma)',BRCA:'Breast Cancer (Invasive Carcinoma)',
@@ -9645,18 +9654,55 @@ async function openDrawer(r, opts) {
         const sbAlleles = bindSorted.filter(b => (b[3]||'').toUpperCase() === 'SB');
         const wbAlleles = bindSorted.filter(b => (b[3]||'').toUpperCase() === 'WB');
         const allBinders = [...sbAlleles, ...wbAlleles];
-        const covSB = sbAlleles.length ? 1 - sbAlleles.reduce((p, b) => p * (1 - (hlaFreq(b[0]) || 0)), 1) : 0;
-        const covAll = allBinders.length ? 1 - allBinders.reduce((p, b) => p * (1 - (hlaFreq(b[0]) || 0)), 1) : 0;
+        /* A stored frequency of exactly 0 means "no usable number", not "nobody carries
+           this". US_HLA_frequency.csv holds values like 9.36e-06 that were truncated to
+           0.0000 when the table was hand-pasted into HLA_FREQ, so a true 1e-5 allele and
+           a missing one are indistinguishable here. 14 alleles are affected (A*02:12,
+           B*08:02, C*16:01 ...) across 382 peptides. Treating them as known contributed
+           nothing to the product anyway, but it let 50 peptides print a bare "0.0%"
+           as though that were a computed result. Keep this local to the coverage block:
+           hlaFreq() itself must keep returning 0 so the HLA table below can show it. */
+        const covFreq = b => { const f = hlaFreq(b[0]); return f ? f : null; };
+        const covSB = sbAlleles.length ? 1 - sbAlleles.reduce((p, b) => p * (1 - (covFreq(b) || 0)), 1) : 0;
+        const covAll = allBinders.length ? 1 - allBinders.reduce((p, b) => p * (1 - (covFreq(b) || 0)), 1) : 0;
+        /* HLA_FREQ covers only 88 alleles, so hlaFreq() returns null for ~15% of the
+           alleles we actually observe and the `|| 0` above drops them from the product
+           silently. Measured 2026-12-24 over the whole atlas: 6,537 of 43,747
+           (peptide, allele) cells have no frequency, 5,183 of 23,756 peptides (21.8%)
+           lose at least one presenting allele, and 1,492 peptides (6.3%) lose ALL of
+           them and so printed a flat "0.0% of the US population" for a peptide that
+           was empirically eluted. The commonest casualties are not rare alleles:
+           C*03:04, C*02:02, B*13:02. HLA-C is worst — only 11 C alleles are listed.
+           Until the table is extended (needs the provenance of US_HLA_frequency.csv
+           from Frank, since widening it shifts a headline number on thousands of
+           peptides) the honest move is to SAY the figure is partial rather than
+           quietly understate it, and to suppress it entirely when nothing is known.
+           Note the bias is one-directional: every omission pushes coverage DOWN, so
+           the true value is always >= what we print. */
+        const unknownAlleles = allBinders.filter(b => covFreq(b) == null).map(b => b[0]);
+        const nKnown = allBinders.length - unknownAlleles.length;
+        const covNote = unknownAlleles.length
+          ? `<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);font-size:12.5px;color:var(--text-2);">`
+            + (nKnown
+                ? `<b style="color:var(--accent-amber,#d89b2c)">Partial estimate.</b> ${unknownAlleles.length} of ${allBinders.length} presenting allele${allBinders.length === 1 ? '' : 's'} `
+                  + `(${unknownAlleles.join(', ')}) ${unknownAlleles.length === 1 ? 'has' : 'have'} no US frequency on file, so ${unknownAlleles.length === 1 ? 'it is' : 'they are'} excluded from the figure above — the true coverage is higher.`
+                : `<b style="color:var(--accent-amber,#d89b2c)">No estimate available.</b> `
+                  + (allBinders.length === 1
+                      ? `This peptide's only presenting allele (${unknownAlleles[0]}) has no US frequency on file, so no coverage can be computed.`
+                      : `None of its ${allBinders.length} presenting alleles (${unknownAlleles.join(', ')}) has a US frequency on file, so no coverage can be computed.`))
+            + `</div>`
+          : '';
         // Sample count comes from nSamples, NOT from summing the per-allele
         // detected counts in bind[4]. That sum double-counts: one sample that
         // presents the peptide on 3 alleles was contributing 3. COAD SLMEQIPHL
         // read "6 samples" (2+2+2) where the real figure is 15.
         //  (Frank, 2026-12-23)
-        return `<div class="section-title" data-tip="Estimates what percentage of the US population could be targeted through this peptide, based on how common the presenting HLA alleles are. Higher coverage = more patients who could benefit from a therapy targeting this peptide.">Population coverage estimate</div>
+        return `<div class="section-title" data-tip="Estimates what percentage of the US population could be targeted through this peptide, based on how common the presenting HLA alleles are. Higher coverage = more patients who could benefit from a therapy targeting this peptide. Computed as 1 - the product of (1 - carrier frequency) over the presenting alleles, assuming loci are independent. Alleles with no US frequency on file are left out, so the figure is a floor, not a point estimate.">Population coverage estimate</div>
     <div style="background:var(--bg-3);border:1px solid var(--border);border-radius:8px;padding:12px 14px;font-size: 14px;color:var(--text-1);line-height:1.6;">
-      <b style="color:var(--accent-cyan)">${(covAll * 100).toFixed(1)}%</b> of the US population carries at least one presenting allele (strong + weak binders).`
-          + (sbAlleles.length ? ` <b style="color:var(--accent-lime)">${(covSB * 100).toFixed(1)}%</b> carry a strong-binding allele.` : '')
-          + `<br>Detected in <b style="color:var(--text-0)">${nSamples}</b> immunopeptidome sample${nSamples === 1 ? '' : 's'} (${r[COL.psm]} PSM${r[COL.psm] === 1 ? '' : 's'}).
+      ${nKnown ? `<b style="color:var(--accent-cyan)">${(covAll * 100).toFixed(1)}%</b> of the US population carries at least one presenting allele (strong + weak binders)${unknownAlleles.length ? ' <i>(at least)</i>' : ''}.` : ''}`
+          + (nKnown && sbAlleles.length && sbAlleles.some(b => covFreq(b) != null) ? ` <b style="color:var(--accent-lime)">${(covSB * 100).toFixed(1)}%</b> carry a strong-binding allele.` : '')
+          + `${nKnown ? '<br>' : ''}Detected in <b style="color:var(--text-0)">${nSamples}</b> immunopeptidome sample${nSamples === 1 ? '' : 's'} (${r[COL.psm]} PSM${r[COL.psm] === 1 ? '' : 's'}).
+      ${covNote}
     </div>`;
       })() : ''}
 
