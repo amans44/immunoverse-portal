@@ -3775,7 +3775,7 @@ Filtering the table by cancer narrows the event count without affecting the 16,6
               <th data-col="gene" data-tip="Gene of origin for this peptide. For canonical antigens this is the gene symbol; for non-canonical classes it may be the ORF, retroelement, or pathogen source.">Gene</th>
               <th data-col="class" data-tip="Molecular aberration class: how this peptide is produced (e.g. canonical self-antigen, splicing variant, cryptic ORF, endogenous retrovirus, mutation, fusion, pathogen).">Class</th>
               <th class="sortable" data-col="psm" data-tip="Fraction of immunopeptidome patients in which this peptide was detected. Higher = more frequently shared across patients.">Recurrence</th>
-              <th class="sortable" data-col="abund" data-tip="Relative abundance rank (0-1) within the cancer immunopeptidome. 1.0 = most abundant peptide; higher values indicate stronger HLA presentation.">Abundance</th>
+              <th class="sortable" data-col="abund" data-tip="Median of the peptide's per-sample relative intensity (0-1) across the immunopeptidome samples that detected it. 1.0 = the most abundant peptide in those samples; higher values indicate stronger HLA presentation. Median, not mean or peak — the same definition used in the manuscript.">Abundance</th>
               <th class="sortable" data-col="score" data-tip="Best spectral match score across all MS/MS spectra identifying this peptide. Higher = more confident identification.">Spectral</th>
               <th data-col="window" data-tip="Tumor-to-normal expression ratio (RNA-Seq TPM). Wide = tumor expression far exceeds normal tissue, ideal for therapeutic targeting. Narrow = expressed in normal tissues too.">T/N window</th>
               <th class="sortable" data-col="depmap" data-tip="DepMap CRISPR essentiality score. Negative values mean the gene is essential for cancer cell survival. More negative = stronger dependency = better drug target.">DepMap</th>
@@ -4663,13 +4663,22 @@ let STATE = {
   sortCol: 'abund', sortDir: -1,
   page: 1, pageSize: 50
 };
-// Row column indices (19 cols per row; cancer code appended at r[19])
+// Row column indices (20 cols per row; cancer code appended at r[20])
 const COL = {
   pep:0, gene:1, cls:2, psm:3, score:4, abund:5, qval:6,
   tumorExp:7, normalExp:8, depmap:9, homo:10, unique:11,
   hlas:12, bind:13, atlas:14, ensg:15, nuorf:16,
-  recurrence:17, totalSamples:18, code:19
+  recurrence:17, totalSamples:18, nSamples:19, code:20
 };
+/* Three counts that are easy to confuse — keep them straight (2026-12-23):
+     COL.psm          raw PSM count (n_psm). 163 PSMs is NOT 163 samples.
+     COL.nSamples     immunopeptidome raw files this peptide was detected in
+                      (= length of detailed_intensity). This is "how many
+                      samples", the number Frank's Dash app reports.
+     COL.totalSamples size of the WHOLE cancer cohort, identical on every row
+                      of a cancer — a denominator, not a per-peptide fact.
+   bind[4] is a per-ALLELE detected count; summing it across alleles counts the
+   same sample once per allele, so it is never a sample total. */
 const DETAIL_CACHE = {};  // {code: {pep: [addq, intens], ...}}
 
 /* ===== Dual-model immunogenicity: DeepImmuno + PRIME ======================
@@ -5672,9 +5681,11 @@ async function loadAll() {
   const rows = [];
   all.forEach(d => {
     d.rows.forEach(r => {
-      // Rows: 19 columns (with recurrence + totalSamples). Pad legacy rows if shorter.
-      while (r.length < 19) r.push(r.length === 14 ? [] : (r.length === 17 ? null : ''));
-      r.push(d.code);  // r[19] = cancer code
+      // Rows: 20 columns (… recurrence, totalSamples, nSamples). Pad legacy rows
+      // if shorter — a pre-2026-12-23 table has no nSamples, so slot 19 becomes
+      // null and the drawer falls back to the detail payload's intensity count.
+      while (r.length < 20) r.push(r.length === 14 ? [] : ((r.length === 17 || r.length === 19) ? null : ''));
+      r.push(d.code);  // r[20] = cancer code
       rows.push(r);
     });
   });
@@ -6061,50 +6072,70 @@ async function navigateSearchResult(action, data) {
 // ============ EXPORT / DOWNLOAD HELPERS ============
 // CORS proxies (tried in order) for the byte-level download flow. Each
 // re-hosts NYU figures with proper CORS headers so the "PNG" button can
-// trigger a real one-click blob download. _proxiedFetch tries Deno first
-// (most reliable network for NYU), falls back to Cloudflare if Deno is
-// down or rate-limits, returns null if both fail (download then falls
-// through to "open in new tab"). SVG figures still render via <img>
-// directly — these proxies are only used by _fetchImageBlob.
+// trigger a real one-click blob download, and so fetchSvgIfExists can read
+// an SVG as text for the interactive viewer. Returns null if every proxy
+// fails (download then falls through to "open in new tab"). The static
+// <img> render path does NOT use these — it hits NYU directly.
+//
+// ⚠ ORDER WAS INVESTIGATED ON 2026-12-17 AND DELIBERATELY LEFT ALONE. Deno
+// stays first. The case for promoting Cloudflare was that Deno is suspended
+// (503 USAGE_EXCEEDED) and so wastes an attempt on every figure — but it is
+// not worth what it looks like:
+//   • a suspended Deno app answers 503 in ~0.12 s, nowhere near the 6 s cap,
+//     so the wasted attempt is negligible rather than the 6 s it appears to be;
+//   • Cloudflare is NOT a healthy primary — measured 1 real figure in 8 on
+//     distinct AML SVGs, the other 7 being NYU login pages (200 text/html) or
+//     502s after ~12 s, which the 6 s cap aborts anyway;
+//   • so both orders cost about the same, and Deno-first keeps the original
+//     intent (better network for NYU) for whenever its limit is raised.
+// Revisit only with a fresh measurement, not from this comment.
 const IMG_PROXIES = [
   'https://immunoverse-proxy.amans44.deno.net/?url=',
   'https://immunoverse-proxy.amansharma-e44.workers.dev/?url=',
 ];
-// ⚠ A BOOLEAN, not a URL. All three uses below are truthy "is any proxy
-// configured at all" checks. It was `IMG_PROXIES[0]` until 2026-12-17, which
-// read like "the proxy to use", so reordering the list silently repointed it
-// and invited a direct `fetch(IMG_PROXY + url)` that skips the fallback chain.
+// ⚠ A BOOLEAN, not a URL. Every use is a truthy "is any proxy configured at
+// all" check, and it must stay that way: when this was `IMG_PROXIES[0]` it
+// looked like "the proxy to use", so reordering the list silently repointed
+// it and invited a caller to fetch with it directly, bypassing the fallback.
 const IMG_PROXY = IMG_PROXIES.length > 0;
 
 async function _proxiedFetch(targetUrl, outcome) {
-  // Ported from index.html on 2026-12-17; the absent/unavailable split ported
-  // 2026-12-18. One attempt per proxy, no retry.
+  // Returns a Response, or null. Pass an `outcome` object to learn WHY it
+  // failed — the two reasons must never be collapsed:
+  //   outcome.reason === 'absent'      a proxy reached NYU and NYU said 404.
+  //                                    The figure genuinely does not exist.
+  //   outcome.reason === 'unavailable' nothing could deliver it (proxy dead,
+  //                                    timed out, or answered with NYU's login
+  //                                    page). Says NOTHING about the figure.
+  // Callers may cache 'absent'. Caching 'unavailable' turns a passing outage
+  // into a figure that stays missing after the outage ends — see the
+  // negative-cache guard in fetchSvgIfExists().
   //
-  // Returns a Response, or null. Pass an `outcome` object to learn WHY:
-  //   outcome.reason === 'absent'      a proxy reached NYU and NYU said 404 —
-  //                                    the figure genuinely is not there.
-  //   outcome.reason === 'unavailable' nothing could deliver it (dead proxy,
-  //                                    timeout, or NYU's login page). Says
-  //                                    NOTHING about whether the figure exists.
-  // Only 'absent' may be cached. Caching 'unavailable' keeps a figure hidden
-  // for a further SVG_EXISTS_TTL after the outage ends.
+  // One attempt per proxy, no retry.
+  //
+  // Retrying was tried on 2026-12-17 and did not help: the Cloudflare Worker
+  // only returns real figures Cloudflare already has cached, and serves NYU's
+  // login page for uncached ones.
+  //
+  // ⚠ RE-MEASURED LATER THE SAME DAY AND STILL TRUE — 1 real figure in 8 on
+  // distinct AML SVGs. ⚠ AND A WARNING ABOUT HOW TO MEASURE IT: re-requesting
+  // a handful of figures looks like full health, because the first request
+  // warms Cloudflare's cache and every repeat then returns REVALIDATED. One
+  // figure even served a real SVG on a cache MISS and NYU's login page later.
+  // So sample DISTINCT figures, once each; a loop over the same few proves
+  // only that caching works.
   let sawNotFound = false;   // a proxy got through and NYU said 404
   for (const proxy of IMG_PROXIES) {
     try {
       // Bad proxy responses can hang for many seconds; cap each attempt so a
-      // download never sits on "Fetching figure…" for long. (Observed: the
-      // Cloudflare Worker 502s after ~12 s.)
+      // download never sits on "Fetching figure…" for long.
       const opts = (window.AbortSignal && AbortSignal.timeout) ? { signal: AbortSignal.timeout(6000) } : {};
       const r = await fetch(proxy + encodeURIComponent(targetUrl), opts);
       if (r.status === 404) { sawNotFound = true; continue; }
       if (!r.ok) continue;
-      // ⚠ A 200 IS NOT PROOF WE GOT THE FIGURE. When NYU bounces a proxy's
-      // egress IP it answers 200 with its "Login to InsideHealth" Drupal page.
+      // A 200 is not proof we got the figure: when NYU bounces a proxy's
+      // egress IP it answers 200 with its "Login to InsideHealth" HTML page.
       // Every target here is a figure (svg/png), so an HTML body is a failure.
-      // Without this the login page was returned as the "SVG": the PNG button
-      // saved it as a .png, and mountInteractiveSvg then failed to parse it and
-      // replaced the figure with its error box (see the ~line 7615 innerHTML,
-      // still destructive here — this guard is what keeps HTML away from it).
       const ct = (r.headers.get('content-type') || '').toLowerCase();
       if (ct.indexOf('text/html') === 0) {
         console.warn('proxy returned HTML instead of the figure:', proxy, targetUrl);
@@ -6171,9 +6202,25 @@ function downloadJson(obj, filename) {
 async function _fetchImageBlob(nyuUrl) {
   if (!IMG_PROXY) return null;
   const r = await _proxiedFetch(nyuUrl);
-  if (!r) return null;
-  try { return await r.blob(); }
-  catch (e) { console.warn('image proxy blob read failed', e); return null; }
+  if (r) {
+    try { return await r.blob(); }
+    catch (e) { console.warn('image proxy blob read failed', e); }
+  }
+  // Proxies down -> read the same PNG straight from the R2 mirror. No proxy
+  // involved, so no quota to exhaust. Needs the bucket's CORS policy to allow
+  // GET from the portal origin; without it this fetch rejects and we return
+  // null exactly as before.
+  const mirror = (typeof window._ivMirrorUrl === 'function') ? window._ivMirrorUrl(nyuUrl) : '';
+  if (mirror) {
+    try {
+      const m = await fetch(mirror, { mode: 'cors' });
+      if (m.ok) {
+        const b = await m.blob();
+        if ((b.type || '').indexOf('image/') === 0) return b;
+      }
+    } catch (e) { console.warn('mirror fetch failed (bucket CORS?):', mirror, e); }
+  }
+  return null;
 }
 
 async function downloadImage(nyuUrl, filename) {
@@ -6237,12 +6284,15 @@ async function downloadAllForPeptide(row, code, btnEl) {
     zip.file(`${stem}/peptide.json`, JSON.stringify({
       cancer: code, peptide: pep, gene: row[COL.gene], ensg,
       class: cls, classLabel: CLASS_LABELS[cls] || cls,
-      psm: row[COL.psm], score: row[COL.score], abundance: row[COL.abund], qvalue: row[COL.qval],
+      psm: row[COL.psm],
+      nSamples: row[COL.nSamples] != null ? row[COL.nSamples] : intens.length,
+      score: row[COL.score],
+      abundanceMedian: row[COL.abund], qvalue: row[COL.qval],
       tumorExpression: row[COL.tumorExp], maxGtexNormal: row[COL.normalExp],
       depmap: row[COL.depmap], homogeneity: row[COL.homo],
       uniqueMapping: !!row[COL.unique], hlaLigandAtlas: row[COL.atlas],
       observedHlas: row[COL.hlas], recurrence: row[COL.recurrence],
-      totalSamples: row[COL.totalSamples], nuorfSubtype: row[COL.nuorf],
+      cohortPatients: row[COL.totalSamples], nuorfSubtype: row[COL.nuorf],
       extras: extra,
     }, null, 2));
 
@@ -6438,13 +6488,32 @@ async function fetchSvgIfExists(svgUrl) {
   const p = (async () => {
     try {
       const outcome = {};
-      const r = await _proxiedFetch(svgUrl, outcome);
+      let r = await _proxiedFetch(svgUrl, outcome);
+      if (!r && outcome.reason !== 'absent') {
+        // Last resort: the R2 mirror, read directly with no proxy in the way.
+        // Only for the kinds actually mirrored (see _ivMirrorSvgUrl), and only
+        // when the figure was 'unavailable' — if NYU told us it is a 404 there
+        // is nothing to find on a byte-identical mirror either.
+        const mirror = (typeof window._ivMirrorSvgUrl === 'function')
+          ? window._ivMirrorSvgUrl(svgUrl) : '';
+        if (mirror) {
+          try {
+            const m = await fetch(mirror, { mode: 'cors' });
+            if (m.ok) { r = m; }
+          } catch (e) {
+            // Expected until the bucket CORS policy is applied.
+            console.warn('SVG mirror unreachable (CORS policy not applied?):', mirror);
+          }
+        }
+      }
       if (!r) {
-        // Record "does not exist" ONLY when a proxy actually reached NYU and
-        // got a 404. A dead proxy, a timeout or NYU's login page means we
-        // could not retrieve it, which says nothing about whether it exists —
-        // and caching that hid the figure for a further SVG_EXISTS_TTL after
-        // the proxies recovered. Do not collapse these two cases.
+        // Remember "this figure does not exist" ONLY when a proxy actually
+        // reached NYU and got a 404. A dead proxy, a timeout, or NYU's login
+        // page means we could not retrieve it — which tells us nothing about
+        // whether it exists. Recording that as exists:false used to hide the
+        // figure for a further hour (SVG_EXISTS_TTL) after the proxies came
+        // back, which is why the SVGs kept "disappearing again" long after
+        // the outage passed. Do not collapse these two cases.
         if (outcome.reason === 'absent') {
           try { localStorage.setItem(SVG_EXISTS_KEY(svgUrl), JSON.stringify({t: Date.now(), exists: false})); } catch (e) {}
         } else {
@@ -6453,10 +6522,7 @@ async function fetchSvgIfExists(svgUrl) {
         return null;
       }
       const text = await r.text();
-      // Belt and braces, as in index.html: only hand back something that is
-      // actually an SVG. Without this, a non-HTML junk body reaches
-      // mountInteractiveSvg(), whose failure path still overwrites its host
-      // with an error box (~line 7615) and destroys the figure.
+      // Belt and braces: only hand back something that is actually an SVG.
       if (!/<svg[\s>]/i.test(text.slice(0, 2000))) {
         console.warn('SVG fetch returned non-SVG content', svgUrl);
         return null;
@@ -7663,7 +7729,10 @@ function mountInteractiveSvg(host, svgText, opts) {
     svgEl = doc.documentElement;
     if (svgEl.querySelector('parsererror')) throw new Error('SVG parse error');
   } catch (e) {
-    host.innerHTML = `<div class="svg-error">Failed to parse SVG: ${e.message}</div>`;
+    // Leave the host untouched: it still holds the plain <img> (SVG, then PNG,
+    // then R2 mirror), which is a working figure. Replacing it with an error
+    // box is what blanked percentile + spectrum when the proxies went bad.
+    console.warn('[iv-svg] interactive mount skipped:', opts.filename || '', e.message);
     return null;
   }
 
@@ -8113,11 +8182,37 @@ window._ivMirrorUrl = function (nyuUrl) {
   if (!IV_ASSET_MIRROR || !nyuUrl) return '';
   // NB: must match on the prefix PLUS its trailing slash. Without it,
   // '.../ImmunoVerse/assets_svg/...' also matches (because 'assets' is a
-  // prefix of 'assets_svg') and SVGs — which are NOT mirrored — would be
-  // rewritten to dead mirror URLs.
+  // prefix of 'assets_svg') and would be rewritten by the PNG rule. The SVG
+  // tree has its own mapping below, because only PART of it is mirrored.
   return nyuUrl.indexOf(IV_NYU_ASSETS + '/') === 0
     ? IV_ASSET_MIRROR + nyuUrl.slice(IV_NYU_ASSETS.length)
     : '';                     // not a mirrored public NYU asset -> left alone
+};
+
+// ---- R2 mirror of the NYU /assets_svg/ figures (added 2026-12-18) --------
+// Also STRICTLY SECONDARY: only ever used after the proxy chain has already
+// failed to deliver the SVG from NYU.
+//
+// ⚠ ONLY PART OF THE SVG TREE IS MIRRORED. `percentile` and `spectrum` are
+// (14,582 files, 1.22 GB); `rank_abundance` is NOT (4,240 files but 5.53 GB of
+// the 6.75 GB tree). So this mapping carries an ALLOWLIST rather than a bare
+// prefix swap — rewriting a rank_abundance URL would point the page at an
+// object that does not exist and turn a working NYU retry into a 404.
+// Keep this in step with KINDS in scripts/resync_r2_mirror.sh.
+//
+// ⚠ Needs a CORS policy on the bucket. PNGs arrive through <img>, which needs
+// no CORS; SVGs are inlined with fetch(), which does. Until the policy in
+// scripts/r2_cors.json is applied, this fallback simply rejects and we behave
+// exactly as before — no worse, just not yet better.
+const IV_NYU_ASSETS_SVG = 'https://genome.med.nyu.edu/public/yarmarkovichlab/ImmunoVerse/assets_svg';
+const IV_SVG_MIRROR     = 'https://pub-1401efdd186340ed829e8c3c2e07533e.r2.dev/assets_svg';
+const IV_SVG_MIRRORED   = /(_percentile\.svg|spectrum)/i;   // mirrored kinds only
+
+window._ivMirrorSvgUrl = function (nyuUrl) {
+  if (!IV_SVG_MIRROR || !nyuUrl) return '';
+  if (nyuUrl.indexOf(IV_NYU_ASSETS_SVG + '/') !== 0) return '';
+  if (!IV_SVG_MIRRORED.test(nyuUrl.slice(nyuUrl.lastIndexOf('/') + 1))) return '';
+  return IV_SVG_MIRROR + nyuUrl.slice(IV_NYU_ASSETS_SVG.length);
 };
 
 // Render chain, in order. Each step only runs because the previous one failed:
@@ -8282,8 +8377,8 @@ function downloadCompareCsv() {
   const rows = COMPARE_CURRENT_ROWS;
   if (!rows || !rows.length) { _toast('No comparison rows to export', 'err'); return; }
   const headers = [
-    'peptide', 'cancer', 'gene', 'class', 'psm', 'recurrence',
-    'abund_rank', 'spectral_score', 'tumor_tpm', 'max_gtex_tpm', 'tumor_normal_ratio',
+    'peptide', 'cancer', 'gene', 'class', 'psm', 'n_samples', 'recurrence',
+    'abundance_median', 'spectral_score', 'tumor_tpm', 'max_gtex_tpm', 'tumor_normal_ratio',
     'depmap', 'homogeneity', 'unique_mapping', 'atlas_normal_tissues',
     'observed_hlas', 'ensg',
   ];
@@ -8292,7 +8387,8 @@ function downloadCompareCsv() {
     const ratio = (t != null && n != null && n > 0) ? (t / Math.max(n, 0.01)).toFixed(2) : '';
     return [
       r[COL.pep], r[COL.code], r[COL.gene], CLASS_LABELS[r[COL.cls]] || r[COL.cls],
-      r[COL.psm], r[COL.recurrence] != null ? (r[COL.recurrence] * 100).toFixed(1) + '%' : '',
+      r[COL.psm], r[COL.nSamples] != null ? r[COL.nSamples] : '',
+      r[COL.recurrence] != null ? (r[COL.recurrence] * 100).toFixed(1) + '%' : '',
       r[COL.abund], r[COL.score], t, n, ratio,
       r[COL.depmap], r[COL.homo], r[COL.unique] === 1 ? 'yes' : 'no',
       (r[COL.atlas] || []).join('; '),
@@ -8322,7 +8418,7 @@ function compileFilters() {
 // Single source of truth for whether a row passes the active filters. `ignoreClass`
 // lets the class chips compute faceted counts (each chip = rows that class would yield).
 function rowPasses(r, F, ignoreClass) {
-  // r schema at COL.* — cancer code at COL.code (19)
+  // r schema at COL.* — cancer code at COL.code (20)
   if (F.cancer && r[COL.code] !== F.cancer) return false;
   if (STATE.inhouseOnly && !window.IV_INHOUSE[r[COL.code]]) return false;
   if (!ignoreClass && F.classFilter.size && !F.classFilter.has(r[COL.cls])) return false;
@@ -8459,9 +8555,9 @@ function renderRows(rows) {
     // never mix a raw count into this %-valued column.
     const recVal = r[COL.recurrence] != null ? (r[COL.recurrence]*100).toFixed(0)+'%' : '—';
     const recTip = r[COL.recurrence] != null
-      ? `Detected in ${(r[COL.recurrence]*100).toFixed(0)}% of ${r[COL.totalSamples]||'?'} patients with this cancer`
+      ? `Detected in ${(r[COL.recurrence]*100).toFixed(0)}% of the ${r[COL.totalSamples]||'?'}-patient ${r[COL.code]} cohort`
       : 'No recurrence data for this cohort';
-    const abundTip = `Abundance rank ${(abund).toFixed(3)} — ${abund > 0.9 ? 'top 10% most abundant' : abund > 0.7 ? 'high abundance' : abund > 0.4 ? 'moderate abundance' : 'lower abundance'} in ${r[COL.code]} immunopeptidome`;
+    const abundTip = `Median per-sample abundance ${(abund).toFixed(3)} — ${abund > 0.9 ? 'top 10% most abundant' : abund > 0.7 ? 'high abundance' : abund > 0.4 ? 'moderate abundance' : 'lower abundance'} in ${r[COL.code]} immunopeptidome`;
     const scoreTip = r[COL.score] ? `Spectral score ${r[COL.score]} — higher = more confident MS/MS identification` : '';
     const windowTip = r[COL.tumorExp] != null && r[COL.normalExp] != null
       ? `Tumor: ${r[COL.tumorExp].toFixed(1)} TPM, Normal: ${r[COL.normalExp].toFixed(1)} TPM — ${(r[COL.tumorExp]/Math.max(r[COL.normalExp],0.01)).toFixed(1)}× ratio`
@@ -8868,8 +8964,9 @@ async function openCompareModal() {
         ${attr('Mutation', mutLine, {html:true})}
         ${attr('Pathogen', pathLine, {html:true})}
         ${attr('PSMs', r => r[COL.psm], {d:0})}
+        ${attr('Samples', r => r[COL.nSamples], {d:0})}
         ${attr('Recurrence', r => r[COL.recurrence] != null ? (r[COL.recurrence]*100).toFixed(0)+'%' : '—', {html:true})}
-        ${attr('Abund. rank', r => r[COL.abund], {d:3})}
+        ${attr('Abund. (median)', r => r[COL.abund], {d:3})}
         ${attr('Spectral score', r => r[COL.score], {d:1})}
         ${attr('Tumor RNA (TPM)', r => r[COL.tumorExp], {d:1})}
         ${attr('Max GTEx normal', r => r[COL.normalExp], {d:1})}
@@ -9029,6 +9126,10 @@ async function openDrawer(r, opts) {
   const pepDetail = detail[pep] || [];
   const addq = pepDetail[0] || [];
   const intens = pepDetail[1] || [];
+  // How many immunopeptidome raw files this peptide was actually detected in.
+  // The row carries it (COL.nSamples); `intens.length` is the same number from
+  // the detail payload and covers a table built before nSamples existed.
+  const nSamples = r[COL.nSamples] ?? intens.length;
   const extra = pepDetail[2] || {};
   const mutations = Array.isArray(extra.mutations) ? extra.mutations : [];
   const pathogen  = extra.pathogen || null;
@@ -9346,10 +9447,11 @@ async function openDrawer(r, opts) {
 
     <div class="pill-row">
       <span class="pill-mini"><b>${pep.length}</b> aa</span>
-      <span class="pill-mini"><b>${r[COL.psm]}</b> PSMs</span>
-      <span class="pill-mini"><b>${(r[COL.abund]||0).toFixed(3)}</b> abund.</span>
-      ${r[COL.recurrence] != null ? `<span class="pill-mini"><b>${(r[COL.recurrence]*100).toFixed(0)}%</b> recurrence</span>` : ''}
-      ${r[COL.totalSamples] ? `<span class="pill-mini"><b>${r[COL.totalSamples]}</b> patients</span>` : ''}
+      <span class="pill-mini" title="Peptide-spectrum matches — how many MS/MS spectra were assigned to this peptide in total. A single sample can contribute many PSMs, so this is NOT a sample count."><b>${r[COL.psm]}</b> PSMs</span>
+      <span class="pill-mini" title="Immunopeptidome raw files in which this peptide was detected."><b>${nSamples}</b> sample${nSamples === 1 ? '' : 's'}</span>
+      <span class="pill-mini" title="Median of this peptide's per-sample relative intensity across the ${nSamples} sample${nSamples === 1 ? '' : 's'} that detected it."><b>${(r[COL.abund]||0).toFixed(3)}</b> abund. (median)</span>
+      ${r[COL.recurrence] != null ? `<span class="pill-mini" title="Fraction of this cancer's cohort in which the peptide was detected."><b>${(r[COL.recurrence]*100).toFixed(0)}%</b> recurrence</span>` : ''}
+      ${r[COL.totalSamples] ? `<span class="pill-mini" title="Size of the whole ${code} cohort — the denominator behind recurrence. It is the same on every ${code} peptide and says nothing about this one.">cohort <b>${r[COL.totalSamples]}</b></span>` : ''}
       ${uniqBadge}
       ${nuorfBadge}
     </div>
@@ -9357,10 +9459,10 @@ async function openDrawer(r, opts) {
     ${mutationBlock}
     ${pathogenBlock}
 
-    <div class="section-title" data-tip="Quantitative scores for this peptide's MS presentation quality. Abundance rank = how prominently this peptide is presented relative to others. Spectral score = confidence of MS/MS identification. Homogeneity = whether the source gene is uniformly expressed across tumor cells (from single-cell RNA). DepMap = gene essentiality (negative = cancer depends on this gene).">Presentation metrics</div>
-    <div class="section-subtitle">Four at-a-glance scores: relative abundance, MS/MS identification confidence, single-cell expression homogeneity, and DepMap tumor-dependency.</div>
+    <div class="section-title" data-tip="Quantitative scores for this peptide's MS presentation quality. Abundance = the median of this peptide&#39;s per-sample relative intensity, i.e. how prominently it is presented relative to other peptides in the samples that detected it. Spectral score = confidence of MS/MS identification. Homogeneity = whether the source gene is uniformly expressed across tumor cells (from single-cell RNA). DepMap = gene essentiality (negative = cancer depends on this gene).">Presentation metrics</div>
+    <div class="section-subtitle">Four at-a-glance scores: median per-sample abundance, MS/MS identification confidence, single-cell expression homogeneity, and DepMap tumor-dependency.</div>
     <div class="bars">
-      <div class="gbar"><div class="lbl">Abundance rank</div><div class="track"><div class="fill" style="width:${abund.toFixed(0)}%"></div></div><div class="v">${(r[COL.abund]||0).toFixed(3)}</div></div>
+      <div class="gbar"><div class="lbl">Abundance (median)</div><div class="track"><div class="fill" style="width:${abund.toFixed(0)}%"></div></div><div class="v">${(r[COL.abund]||0).toFixed(3)}</div></div>
       <div class="gbar"><div class="lbl">Spectral score</div><div class="track"><div class="fill" style="width:${scoreW}%"></div></div><div class="v">${r[COL.score]||'—'}</div></div>
       <div class="gbar"><div class="lbl">Homogeneity (scRNA)</div><div class="track"><div class="fill" style="width:${((r[COL.homo]||0)*100).toFixed(0)}%"></div></div><div class="v">${r[COL.homo]!=null ? r[COL.homo].toFixed(2) : '—'}</div></div>
       <div class="gbar"><div class="lbl">DepMap essentiality</div><div class="track"><div class="fill fill-dep" style="width:${Math.max(0, Math.min(100, (-(r[COL.depmap]||0))*50+50)).toFixed(0)}%"></div></div><div class="v">${r[COL.depmap]!=null ? r[COL.depmap].toFixed(2) : '—'}</div></div>
@@ -9509,7 +9611,7 @@ async function openDrawer(r, opts) {
 
     <!-- ============ DATA TABLES (moved below the plots, May 2026) ============ -->
     ${intensBlock ? `
-    <div class="section-title" data-tip="Raw mass spectrometry signal intensity for this peptide across individual immunopeptidome samples. Higher intensity = more copies of this peptide are being presented on the tumor cell surface in that sample. Consistent detection across multiple samples supports the peptide as a shared (not private) target.">Per-sample MS intensity (top ${Math.min(intens.length,10)})</div>
+    <div class="section-title" data-tip="Raw mass spectrometry signal intensity for this peptide across individual immunopeptidome samples. Higher intensity = more copies of this peptide are being presented on the tumor cell surface in that sample. Consistent detection across multiple samples supports the peptide as a shared (not private) target.">Per-sample MS intensity (top ${Math.min(intens.length,10)} of ${intens.length})</div>
     <div class="section-subtitle">Normalized MS intensity in the individual patient samples that detected this peptide — consistent high bars across samples indicate a shared, robustly presented target.</div>
     ${intensBlock}` : ''}
 
@@ -9545,12 +9647,16 @@ async function openDrawer(r, opts) {
         const allBinders = [...sbAlleles, ...wbAlleles];
         const covSB = sbAlleles.length ? 1 - sbAlleles.reduce((p, b) => p * (1 - (hlaFreq(b[0]) || 0)), 1) : 0;
         const covAll = allBinders.length ? 1 - allBinders.reduce((p, b) => p * (1 - (hlaFreq(b[0]) || 0)), 1) : 0;
-        const totalDetected = bind.reduce((s, b) => s + (b[4] || 0), 0);
+        // Sample count comes from nSamples, NOT from summing the per-allele
+        // detected counts in bind[4]. That sum double-counts: one sample that
+        // presents the peptide on 3 alleles was contributing 3. COAD SLMEQIPHL
+        // read "6 samples" (2+2+2) where the real figure is 15.
+        //  (Frank, 2026-12-23)
         return `<div class="section-title" data-tip="Estimates what percentage of the US population could be targeted through this peptide, based on how common the presenting HLA alleles are. Higher coverage = more patients who could benefit from a therapy targeting this peptide.">Population coverage estimate</div>
     <div style="background:var(--bg-3);border:1px solid var(--border);border-radius:8px;padding:12px 14px;font-size: 14px;color:var(--text-1);line-height:1.6;">
       <b style="color:var(--accent-cyan)">${(covAll * 100).toFixed(1)}%</b> of the US population carries at least one presenting allele (strong + weak binders).`
           + (sbAlleles.length ? ` <b style="color:var(--accent-lime)">${(covSB * 100).toFixed(1)}%</b> carry a strong-binding allele.` : '')
-          + `<br>Detected across <b style="color:var(--text-0)">${totalDetected}</b> immunopeptidome sample(s) total.
+          + `<br>Detected in <b style="color:var(--text-0)">${nSamples}</b> immunopeptidome sample${nSamples === 1 ? '' : 's'} (${r[COL.psm]} PSM${r[COL.psm] === 1 ? '' : 's'}).
     </div>`;
       })() : ''}
 
@@ -9608,9 +9714,18 @@ function windowInterp(tumor, normal) {
 function interp(r) {
   const bits = [];
   const psm = r[COL.psm], cls = r[COL.cls];
-  if (psm >= 10) bits.push(`Recurrent across ${psm} immunopeptidome samples — shared target candidate.`);
-  else if (psm >= 3) bits.push(`Detected in ${psm} samples — moderate recurrence.`);
-  else bits.push(`Detected in ${psm} sample(s) — private candidate.`);
+  // Recurrence is judged on SAMPLES, not PSMs. These two sentences used to read
+  // the PSM count as a sample count ("Recurrent across 163 immunopeptidome
+  // samples" for a peptide seen in 15 raw files), which overstated every row
+  // whose peptide was repeatedly sequenced in the same sample. (Frank, 2026-12-23)
+  // nSamples is absent only on a table built before 2026-12-23; the clause is
+  // then dropped rather than silently falling back to the PSM count.
+  const nSamp = r[COL.nSamples];
+  const psmTxt = `${psm} PSM${psm === 1 ? '' : 's'}`;
+  if (nSamp == null) bits.push(`Detected with ${psmTxt}.`);
+  else if (nSamp >= 10) bits.push(`Recurrent across ${nSamp} immunopeptidome samples (${psmTxt}) — shared target candidate.`);
+  else if (nSamp >= 3) bits.push(`Detected in ${nSamp} immunopeptidome samples (${psmTxt}) — moderate recurrence.`);
+  else bits.push(`Detected in ${nSamp} immunopeptidome sample${nSamp === 1 ? '' : 's'} (${psmTxt}) — private candidate.`);
   const ratio = r[COL.tumorExp] && r[COL.normalExp] ? r[COL.tumorExp]/Math.max(r[COL.normalExp],0.01) : 0;
   if (ratio > 10) bits.push(`Tumor expression >${ratio.toFixed(0)}× highest normal tissue — wide therapeutic window.`);
   else if (ratio > 3) bits.push(`Tumor/normal ratio ${ratio.toFixed(1)}× — moderate window.`);
@@ -9678,7 +9793,7 @@ function updateCsvLink(filt) {
   // Build a data URI CSV of the currently filtered rows (with all integrated columns)
   const header = [
     'cancer','peptide','length','gene','ensg','class','nuorf_subtype',
-    'psm','score','abund_rank','qval','recurrence','total_patients',
+    'psm','n_samples','score','abundance_median','qval','recurrence','cohort_patients',
     'tumor_expr','max_gtex','t_n_ratio','depmap','homogeneity','unique','safe',
     'hlas','binding_detail','normal_tissues'
   ];
@@ -9694,7 +9809,8 @@ function updateCsvLink(filt) {
     return [
       r[COL.code], r[COL.pep], r[COL.pep].length, r[COL.gene]||'', r[COL.ensg]||'',
       r[COL.cls], r[COL.nuorf]||'',
-      r[COL.psm], r[COL.score]||'', r[COL.abund]||'', r[COL.qval]||'',
+      r[COL.psm], r[COL.nSamples]!=null ? r[COL.nSamples] : '',
+      r[COL.score]||'', r[COL.abund]||'', r[COL.qval]||'',
       r[COL.recurrence]!=null ? r[COL.recurrence] : '', r[COL.totalSamples]||'',
       tExp||'', nExp||'', ratio,
       r[COL.depmap]!=null?r[COL.depmap]:'', r[COL.homo]!=null?r[COL.homo]:'',

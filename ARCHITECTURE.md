@@ -38,7 +38,7 @@ it works that way*. It has two parts:
 | Path | File | Audience | Notes |
 |---|---|---|---|
 | `/` | `index.html` | Main public landing — full atlas (21 cancers, all peptides, drawer, search, chatbot) | Production. All recent figure-rendering & proxy changes live here first. |
-| `/demo/` | `demo/index.html` | Public preview — curated subset (AML, NBL, SKCM only) | Intentionally pinned: Aman wants demo & reviewers untouched unless explicitly asked. |
+| `/demo/` | `demo/index.html` | Public preview — curated subset (AML, NBL, SKCM only) | Intentionally pinned: Aman wants demo & reviewers untouched unless explicitly asked. UI still pinned to the older build; on 2026-12-23 the number-correctness fixes were ported in by hand and `build_demo.py` re-run, because stale data + a new root schema would have broken its Cancer column. |
 | `/reviewers/` | `reviewers/index.html` | Editor / paper-reviewer access | Same constraint as `/demo/`. |
 | `/hub/` | `hub/index.html` | **PRIVATE (2026-07-22)** — curated *unprocessed* immunopeptidomic datasets, metadata + SLURM download scripts. Approved members only. | Light theme by default, dark toggle. 36 cancers fetched at runtime from a private GCS bucket through the auth service; **no data in this repo**. Signed-out or un-granted visitors get the access gate. |
 
@@ -865,6 +865,37 @@ a `.png`.
 ---
 
 ## Change log
+
+### 2026-12-23c (mirrors) — /reviewers/ and /demo/ brought onto the new numbers
+
+Both mirrors carry their own `data_js/`, `data/` and `index.html`, so neither the
+code commits nor the data rebuilds reached them: `/reviewers/` was still serving
+`SLMEQIPHL` at abundance 0.5363 with 19-column rows, i.e. all four of Frank's
+defects, in front of paper reviewers.
+
+**The trap that makes this a coupled change.** Both mirrors had `code:19` and
+`while (r.length < 19)`. Handing either one a 20-column row pushes the cancer
+code to `r[20]` while `COL.code` still reads `r[19]` — which is now `nSamples`.
+The Cancer column would render a number, and cancer filtering and every
+code-keyed figure URL would break. **Never refresh a mirror's data without its
+`index.html` in the same commit, in either direction.**
+
+- **`/reviewers/`** — the documented refresh: `sync_reviewers.py` for the data,
+  then `index.html` and `chatbot/chatbot.js` copied by hand (`COPY_INDEX` stays
+  False). Verified served from `/reviewers/`: `IV_BYPASS_LOCK` true and **0
+  locked cancers**, so it is still login-free; 26,546 rows; Cancer column reads
+  "COAD"; SLMEQIPHL shows 15 samples / 0.440 median / cohort 35.
+- **`/demo/`** — deliberately NOT given the root `index.html`, because it is
+  pinned to an older UI and has its own locked-teaser concept that the root page
+  does not implement. Instead the same 16 edits were ported into
+  `demo/index.html` by hand (column contract, `nSamples`, pill row, coverage
+  line, `interp()`, abundance labels, both CSV headers, `peptide.json` keys), and
+  `build_demo.py` rebuilt its data layer. Verified: 10,588 rows, Cancer column
+  reads "NBL", QYNPIRTTF shows 12 samples / 0.935 median / cohort 16, no console
+  errors.
+
+Both mirrors still drift by design — `refresh-data.yml` rebuilds only the root.
+They freeze again at this point until someone refreshes them on request.
 
 ### 2026-12-23b (audit for more of the same) — extended panel deduped and sorted
 
