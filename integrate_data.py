@@ -1477,21 +1477,43 @@ def process_cancer(code, immuno_lookup, immuno_stats, transcript_map=None, prime
                 # and the frontend reads b[8] as undefined === not available.
                 b.append((prime_lookup or {}).get((pep, allele)))
 
-            # Parse additional_query for extended binding predictions
+            # Parse additional_query for extended binding predictions.
+            #
+            # `additional_query` repeats an allele once per sample that carries
+            # it, so the same (peptide, allele) prediction arrives many times —
+            # 78.6% of panels held duplicates, worst case SKCM EVDPIGHLY with 90
+            # entries over 26 distinct alleles. The repeats are byte-identical
+            # (verified: 0 of 129,869 distinct pairs ever disagree on
+            # rank/nM/category), so collapsing them loses nothing.
+            #
+            # It is also not in rank order (88.2% of panels), while the drawer
+            # shows only the first 12 under a legend promising "sorted by rank
+            # (tightest binders first)". Together those two meant 11.2% of
+            # peptides displayed something other than their 12 tightest alleles
+            # — AML FAGEGLRTL hid C*03:03 at rank 0.003 behind B*35:01 at 1.196.
+            # Dedupe and sort here so the table, the legend, the "of N" count and
+            # the CSV export all agree. (2026-12-23)
             addq_raw = safe_eval(r.get('additional_query', ''))
-            addq = []
+            addq_by_allele = {}
             if isinstance(addq_raw, (list, tuple)):
                 for entry in addq_raw:
                     if isinstance(entry, (list, tuple)) and len(entry) >= 4:
                         allele = normalize_hla(str(entry[0]))
-                        if allele:
-                            immuno_score = immuno_lookup.get((pep, allele))
-                            addq.append([
-                                allele,
-                                round(safe_float(entry[1]) or 0, 3),
-                                round(safe_float(entry[2]) or 0, 1),
-                                str(entry[3]) if entry[3] else ''
-                            ])
+                        if not allele:
+                            continue
+                        rank = round(safe_float(entry[1]) or 0, 3)
+                        row_vals = [
+                            allele,
+                            rank,
+                            round(safe_float(entry[2]) or 0, 1),
+                            str(entry[3]) if entry[3] else ''
+                        ]
+                        # Keep the tightest rank if a future table ever does
+                        # disagree, rather than letting file order decide.
+                        prev = addq_by_allele.get(allele)
+                        if prev is None or rank < prev[1]:
+                            addq_by_allele[allele] = row_vals
+            addq = sorted(addq_by_allele.values(), key=lambda b: b[1])
 
             # `intens` (detailed_intensity) was already parsed above, where the
             # abundance median is computed from it.

@@ -82,6 +82,23 @@ The raw `samples` column is a fourth thing again: *biological conditions*, alway
 is the figure to display. Per-allele detected counts (`bind[4]`) must never be
 summed into a sample total — that counts one sample once per presenting allele.
 
+#### Extended NetMHCpan panel is deduped and rank-sorted at build time
+
+`additional_query` repeats an allele once per sample carrying it, and is not in
+rank order. The drawer shows only the first 12 under a legend promising "sorted
+by rank (tightest binders first)", so before 2026-12-23 that legend was false on
+88.2% of panels and 11.2% of peptides displayed something other than their 12
+tightest alleles. `integrate_data.py` now collapses the panel to one row per
+allele (keeping the tightest rank) and sorts by rank, so the table, the legend,
+the "of N" count and `extended_predictions.csv` all agree. The repeats are
+byte-identical — 0 of 129,869 distinct (peptide, allele) pairs ever disagreed on
+rank/nM/category — so nothing is lost. `integrate_inhouse.py` mirrors it.
+
+Note the contrast with `bind` (the *observed* panel), which was always deduped
+per allele by `parse_bind_data()`, and whose `bind[4]`/`bind[6]` pair counts
+biological conditions on both sides — numerator and denominator agree, verified
+across all 43,747 per-HLA cells (0 with `detected > total`).
+
 #### Abundance = median of `detailed_intensity`
 
 `abund` (row slot 5, and the table's default sort) is `median(detailed_intensity)`
@@ -848,6 +865,51 @@ a `.png`.
 ---
 
 ## Change log
+
+### 2026-12-23b (audit for more of the same) — extended panel deduped and sorted
+
+After shipping Frank's four corrections, swept the portal for the same three bug
+classes: a value read from the wrong raw column, a count labelled as something it
+is not, and a derived count that double-counts.
+
+**Found and fixed — the extended NetMHCpan panel.** Same family as his point 3.
+`additional_query` repeats an allele per carrying sample and is not rank-ordered;
+the drawer sliced the first 12 under a "sorted by rank" legend. 78.6% of panels
+(20,237 of 25,739) carried duplicates, 88.2% were not in rank order, and **11.2%
+of peptides were showing something other than their 12 tightest binders**. AML
+`FAGEGLRTL` hid C\*03:03 at rank 0.003 behind B\*35:01 at 1.196; SKCM
+`EVDPIGHLY` claimed "90 allele predictions" for 26 distinct alleles and buried
+its best binder, A\*01:01 at 0.002, outside the visible rows. Now deduped (keep
+tightest rank) and sorted at build time. Verified on 12,843 rebuilt panels: 0
+still duplicated or unsorted, no allele lost.
+
+**Checked and found clean:**
+- Every remaining `COL.psm` use is labelled "PSM"; no other sample/PSM mix-up.
+- Every `totalSamples` use now names the cohort.
+- `bind` is deduped per allele by `parse_bind_data()`; its `n/N` agrees in units
+  (0 of 43,747 cells with `detected > total`).
+- Recurrence and PSM filters read their own columns; the "Recurrence" header's
+  `data-col="psm"` is a legacy *name* that `cmap` maps to index 17 — not a bug.
+- `HLA_FREQ` holds carrier (phenotype) frequencies, e.g. A\*02:01 = 0.4041, which
+  is what `1 - prod(1 - f)` and the label "carries at least one" require.
+- The chatbot shell narrates no per-peptide numbers.
+
+**Flagged, deliberately NOT changed — two judgement calls for Frank:**
+1. `best_pep` is exported as `qval` / `qvalue`. In MS output "PEP" is a posterior
+   error probability, which is not a q-value. Only ever surfaced in the two
+   exports, never on screen. Renaming it is a guess about Frank's pipeline, so
+   ask first.
+2. Population coverage multiplies carrier frequencies as if alleles were
+   independent, which over-counts across loci (two A alleles compete for two
+   slots). Standard approximation and labelled "estimate"; left alone.
+
+**Hard evidence for the open COAD/KIRC cohort question.** Now that the pill row
+shows recurrence and cohort size side by side, the contradiction is on screen:
+**814 of 3,101 COAD rows and 171 of 620 KIRC rows carry a recurrence percentage
+that no whole number of samples can produce against the displayed cohort size**
+(e.g. COAD 0.22 x 35 = 7.7; it is 2/9 against the implied cohort of 9). Every
+other cancer is reachable on every row. Give Frank these counts when asking for
+the searched-sample list.
 
 ### 2026-12-23 (Frank's four SLMEQIPHL corrections) — ⚠ CODE ONLY; THE DATA REBUILD HAS NOT SHIPPED
 

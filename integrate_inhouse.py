@@ -345,16 +345,26 @@ def process_inhouse(source_dir: Path, code: str, name: str, group: str):
                 b.append(n_total)
                 b.append(round(b[4] / n_total, 4) if n_total > 0 else None)
 
+            # Deduped per allele and sorted by rank, exactly as the public atlas
+            # does — see the long note in integrate_data.process_cancer for why
+            # (`additional_query` repeats an allele per carrying sample, and the
+            # drawer shows only the first 12 under a "sorted by rank" legend).
             addq_raw = I.safe_eval(r.get('additional_query', ''))
-            addq = []
+            addq_by_allele = {}
             if isinstance(addq_raw, (list, tuple)):
                 for entry in addq_raw:
                     if isinstance(entry, (list, tuple)) and len(entry) >= 4:
                         allele = I.normalize_hla(str(entry[0]))
-                        if allele:
-                            addq.append([allele, round(I.safe_float(entry[1]) or 0, 3),
-                                         round(I.safe_float(entry[2]) or 0, 1),
-                                         str(entry[3]) if entry[3] else ''])
+                        if not allele:
+                            continue
+                        rank = round(I.safe_float(entry[1]) or 0, 3)
+                        prev = addq_by_allele.get(allele)
+                        if prev is None or rank < prev[1]:
+                            addq_by_allele[allele] = [
+                                allele, rank,
+                                round(I.safe_float(entry[2]) or 0, 1),
+                                str(entry[3]) if entry[3] else '']
+            addq = sorted(addq_by_allele.values(), key=lambda b: b[1])
 
             # `intens` (detailed_intensity) was parsed above, where the abundance
             # median is computed from it.
